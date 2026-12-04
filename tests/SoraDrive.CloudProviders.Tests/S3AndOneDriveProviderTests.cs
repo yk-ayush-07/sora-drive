@@ -186,6 +186,58 @@ public sealed class S3AndOneDriveProviderTests
         Assert.Equal(5_368_709_120L, quota.TotalBytes);
     }
 
+    [Fact]
+    public async Task OneDrive_UploadResumableAsync_WithExistingSession_ResumesFromNextExpectedRange()
+    {
+        const int totalLength = 9 * 1024 * 1024;
+        byte[] payload = Enumerable.Range(0, totalLength).Select(i => (byte)(i % 241)).ToArray();
+        string uploadUri = "https://graph.microsoft.com/uploadSession/abc-123";
+        byte[]? tailBytes = null;
+        var seenMethods = new List<string>();
+
+        var handler = new FakeHandler(req =>
+        {
+            seenMethods.Add(req.Method.Method);
+            if (req.Method == HttpMethod.Get)
+            {
+                string statusJson = $$"""{"uploadUrl":"{{uploadUri}}","nextExpectedRanges":["{{8 * 1024 * 1024}}-"]}""";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(statusJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            tailBytes = req.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            string doneJson = JsonSerializer.Serialize(new
+            {
+                id = "od-resumed-1",
+                name = "archive.zip",
+                size = totalLength,
+                parentReference = new { id = "root" }
+            });
+            return new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = new StringContent(doneJson, Encoding.UTF8, "application/json")
+            };
+        });
+
+        var onedrive = new OneDriveProvider("od1", "My OneDrive", "client-id", null, new HttpClient(handler), new InMemoryTokenStore());
+        using var ms = new MemoryStream(payload);
+
+        var item = await onedrive.UploadResumableAsync(
+            "root",
+            "archive.zip",
+            ms,
+            totalLength,
+            null,
+            uploadUri,
+            onSessionUpdated: null);
+
+        Assert.Equal("od-resumed-1", item.Id);
+        Assert.Equal(["GET", "PUT"], seenMethods);
+        Assert.Equal(payload.AsSpan(8 * 1024 * 1024).ToArray(), tailBytes);
+    }
+
     private sealed class InMemoryTokenStore : ITokenStore
     {
         private OAuthTokenSet? _token = new()

@@ -60,6 +60,39 @@ public sealed class SeekableAesGcmCrypto : ISeekableCrypto
             plaintextLength);
     }
 
+    public Stream CreateDeterministicEncryptingReadStream(
+        Stream plaintextInput,
+        byte[] masterKey,
+        long plaintextLength,
+        byte[]? existingFileSalt,
+        out EncryptedContainerHeader header)
+    {
+        ValidateMasterKey(masterKey);
+
+        byte[] fileSalt;
+        if (existingFileSalt is { Length: > 0 })
+        {
+            if (existingFileSalt.Length != 32)
+                throw new ArgumentException("File salt must be 32 bytes.", nameof(existingFileSalt));
+            fileSalt = existingFileSalt.ToArray();
+        }
+        else
+        {
+            fileSalt = RandomNumberGenerator.GetBytes(32);
+        }
+
+        byte[] fileKey = DeriveKey(masterKey, fileSalt, FileKeyInfo);
+        header = new EncryptedContainerHeader(DefaultChunkPlaintextSize, plaintextLength, fileSalt);
+
+        return new SeekableEncryptingStream(
+            plaintextInput,
+            fileKey,
+            fileSalt,
+            DefaultChunkPlaintextSize,
+            plaintextLength,
+            deterministicNonces: true);
+    }
+
     public async Task<EncryptedContainerHeader> EncryptStreamAsync(
         Stream plaintextInput,
         Stream encryptedOutput,
@@ -204,6 +237,17 @@ public sealed class SeekableAesGcmCrypto : ISeekableCrypto
 
     private static byte[] DeriveKey(byte[] masterKey, byte[] fileSalt, byte[] info)
         => HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, 32, fileSalt, info);
+
+    internal static void DeriveDeterministicNonce(ReadOnlySpan<byte> fileKey, long chunkIndex, Span<byte> destinationNonce)
+    {
+        Span<byte> msg = stackalloc byte[16];
+        "SORAENC1"u8.CopyTo(msg);
+        BinaryPrimitives.WriteInt64LittleEndian(msg[8..16], chunkIndex);
+
+        Span<byte> hmac = stackalloc byte[32];
+        HMACSHA256.HashData(fileKey, msg, hmac);
+        hmac[..SeekableContainerFormat.NonceBytes].CopyTo(destinationNonce);
+    }
 
     internal static void BuildAad(Span<byte> aad, ReadOnlySpan<byte> fileSalt, long chunkIndex, bool isLast)
     {

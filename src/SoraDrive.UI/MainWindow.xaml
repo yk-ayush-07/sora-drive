@@ -523,6 +523,13 @@
                                                         <StackPanel>
                                                             <DockPanel>
                                                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                    <Button Style="{StaticResource LiquidGlassButtonStyle}"
+                                                                            Content="Re-Sign In"
+                                                                            Tag="{Binding AccountId}"
+                                                                            Visibility="{Binding ReauthVisibility}"
+                                                                            Padding="12,6" FontSize="11.5"
+                                                                            Margin="0,0,6,0"
+                                                                            Click="ReauthenticateAccount_Click"/>
                                                                     <Button Style="{StaticResource SoftGlassButtonStyle}"
                                                                             Content="Refresh"
                                                                             Tag="{Binding AccountId}"
@@ -610,10 +617,17 @@
 
                                                 <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
                                                         BorderThickness="1" CornerRadius="10" Padding="13,11" Margin="0,0,0,14">
-                                                    <CheckBox x:Name="EncryptUploadsCheck"
-                                                              Style="{StaticResource GlassCheckBoxStyle}"
-                                                              IsChecked="True"
-                                                              Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                    <StackPanel>
+                                                        <CheckBox x:Name="EncryptUploadsCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="True"
+                                                                  Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                        <CheckBox x:Name="GoogleEncryptFoldersCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="False"
+                                                                  Margin="0,8,0,0"
+                                                                  Content="Also encrypt folder names (off keeps cloud folders readable)"/>
+                                                    </StackPanel>
                                                 </Border>
 
                                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
@@ -658,10 +672,17 @@
 
                                                 <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
                                                         BorderThickness="1" CornerRadius="10" Padding="13,11" Margin="0,0,0,14">
-                                                    <CheckBox x:Name="DropboxEncryptCheck"
-                                                              Style="{StaticResource GlassCheckBoxStyle}"
-                                                              IsChecked="True"
-                                                              Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                    <StackPanel>
+                                                        <CheckBox x:Name="DropboxEncryptCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="True"
+                                                                  Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                        <CheckBox x:Name="DropboxEncryptFoldersCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="False"
+                                                                  Margin="0,8,0,0"
+                                                                  Content="Also encrypt folder names (off keeps cloud folders readable)"/>
+                                                    </StackPanel>
                                                 </Border>
 
                                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
@@ -759,10 +780,17 @@
 
                                                 <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
                                                         BorderThickness="1" CornerRadius="10" Padding="13,11" Margin="0,0,0,16">
-                                                    <CheckBox x:Name="SftpEncryptCheck"
-                                                              Style="{StaticResource GlassCheckBoxStyle}"
-                                                              IsChecked="True"
-                                                              Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                    <StackPanel>
+                                                        <CheckBox x:Name="SftpEncryptCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="True"
+                                                                  Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                        <CheckBox x:Name="SftpEncryptFoldersCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="False"
+                                                                  Margin="0,8,0,0"
+                                                                  Content="Also encrypt folder names (off keeps cloud folders readable)"/>
+                                                    </StackPanel>
                                                 </Border>
 
                                                 <Button Style="{StaticResource LiquidGlassButtonStyle}"
@@ -782,10 +810,17 @@
 
                                                 <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
                                                         BorderThickness="1" CornerRadius="10" Padding="13,11" Margin="0,0,0,14">
-                                                    <CheckBox x:Name="OneDriveEncryptCheck"
-                                                              Style="{StaticResource GlassCheckBoxStyle}"
-                                                              IsChecked="True"
-                                                              Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                    <StackPanel>
+                                                        <CheckBox x:Name="OneDriveEncryptCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="True"
+                                                                  Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                        <CheckBox x:Name="OneDriveEncryptFoldersCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="False"
+                                                                  Margin="0,8,0,0"
+                                                                  Content="Also encrypt folder names (off keeps cloud folders readable)"/>
+                                                    </StackPanel>
                                                 </Border>
 
                                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
@@ -870,10 +905,17 @@
 
                                                 <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
                                                         BorderThickness="1" CornerRadius="10" Padding="13,11" Margin="0,0,0,16">
-                                                    <CheckBox x:Name="S3EncryptCheck"
-                                                              Style="{StaticResource GlassCheckBoxStyle}"
-                                                              IsChecked="True"
-                                                              Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                    <StackPanel>
+                                                        <CheckBox x:Name="S3EncryptCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="True"
+                                                                  Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                        <CheckBox x:Name="S3EncryptFoldersCheck"
+                                                                  Style="{StaticResource GlassCheckBoxStyle}"
+                                                                  IsChecked="False"
+                                                                  Margin="0,8,0,0"
+                                                                  Content="Also encrypt folder names (off keeps cloud folders readable)"/>
+                                                    </StackPanel>
                                                 </Border>
 
                                                 <Button Style="{StaticResource LiquidGlassButtonStyle}"
@@ -1090,6 +1132,27 @@
                                                 Margin="8,0,0,0"
                                                 Click="BrowseSyncRoot_Click"/>
                                         <TextBox x:Name="SyncRootPathBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                    </DockPanel>
+
+                                    <TextBlock Text="Virtual Drive Letter (This PC, e.g. S:)" Style="{StaticResource FieldLabelStyle}"/>
+                                    <DockPanel Margin="0,0,0,16">
+                                        <Button DockPanel.Dock="Right"
+                                                Style="{StaticResource SoftGlassButtonStyle}"
+                                                Content="Apply Drive"
+                                                Margin="8,0,0,0"
+                                                Click="ApplyDriveLetter_Click"/>
+                                        <ComboBox x:Name="DriveLetterCombo"
+                                                  Style="{StaticResource GlassComboBoxStyle}">
+                                            <ComboBoxItem Content="None (Use Folder &amp; This PC Shortcut)" Tag=""/>
+                                            <ComboBoxItem Content="S: (Sora Drive)" Tag="S"/>
+                                            <ComboBoxItem Content="V:" Tag="V"/>
+                                            <ComboBoxItem Content="X:" Tag="X"/>
+                                            <ComboBoxItem Content="Z:" Tag="Z"/>
+                                            <ComboBoxItem Content="M:" Tag="M"/>
+                                            <ComboBoxItem Content="K:" Tag="K"/>
+                                            <ComboBoxItem Content="R:" Tag="R"/>
+                                            <ComboBoxItem Content="T:" Tag="T"/>
+                                        </ComboBox>
                                     </DockPanel>
 
                                     <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"

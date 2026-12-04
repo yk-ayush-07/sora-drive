@@ -37,6 +37,13 @@ public interface ISeekableCrypto
         long plaintextLength,
         out EncryptedContainerHeader header);
 
+    Stream CreateDeterministicEncryptingReadStream(
+        Stream plaintextInput,
+        byte[] masterKey,
+        long plaintextLength,
+        byte[]? existingFileSalt,
+        out EncryptedContainerHeader header);
+
     EncryptedContainerHeader ParseHeader(ReadOnlySpan<byte> headerBytes);
 
     byte[] DecryptMappedRange(

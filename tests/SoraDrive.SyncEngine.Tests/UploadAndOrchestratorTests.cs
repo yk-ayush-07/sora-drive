@@ -615,4 +615,294 @@ public class UploadAndOrchestratorTests : IDisposable
         public Task<CloudItem> MoveOrRenameAsync(string fileId, string? newParentId, string? newName, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<string?> CreateShareLinkAsync(string fileId, CancellationToken ct = default) => throw new NotImplementedException();
     }
+
+    [Fact]
+    public async Task WaitForFileReadyAsync_WaitsUntilFileLengthStabilizes()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string file = Path.Combine(_tempDir, "growing.bin");
+        await File.WriteAllBytesAsync(file, new byte[256]);
+
+        using (var writer = new FileStream(file, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
+        {
+            writer.Seek(0, SeekOrigin.End);
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(80);
+                writer.Write(new byte[512]);
+                writer.Flush();
+                await Task.Delay(120);
+                writer.Write(new byte[512]);
+                writer.Flush();
+                writer.Dispose();
+            });
+
+            bool ready = await SoraSyncOrchestrator.WaitForFileReadyAsync(file);
+            Assert.True(ready);
+        }
+
+        Assert.Equal(256 + 512 + 512, new FileInfo(file).Length);
+        Assert.False(await SoraSyncOrchestrator.WaitForFileReadyAsync(Path.Combine(_tempDir, "missing.bin")));
+    }
+
+    [Fact]
+    public async Task UploadQueueManager_ResumableEncryptedRestart_ReusesSaltAndInvalidatesOnTamper()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string uploadsPath = Path.Combine(_tempDir, "uploads.json");
+        string localFile = Path.Combine(_tempDir, "secret.bin");
+        byte[] plaintext1 = RandomNumberGenerator.GetBytes(80 * 1024);
+        await File.WriteAllBytesAsync(localFile, plaintext1);
+
+        var crypto = new SeekableAesGcmCrypto(chunkPlaintextSize: 16 * 1024);
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+
+        // 1. First run cancels via serviceCt after saving resumable session + salt (simulating app shutdown)
+        using var cts1 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var queue1 = new UploadQueueManager(crypto, uploadsPath);
+        var task1 = queue1.Enqueue(localFile, "acc1", "root", encrypt: true);
+        var provider1 = new ResumableStubProvider(abortOnUpload: () =>
+        {
+            cts1.Cancel();
+            cts1.Token.ThrowIfCancellationRequested();
+        });
+
+        var run1 = queue1.RunAsync(id => id == "acc1" ? provider1 : null, () => masterKey, cts1.Token);
+        try { await run1; } catch (OperationCanceledException) { }
+
+        Assert.Equal(UploadState.Queued, task1.State);
+        Assert.NotNull(task1.ResumableSessionUri);
+        Assert.NotNull(task1.ResumableFileSaltBase64);
+        Assert.NotNull(task1.SourceFingerprintSha256);
+
+        string savedJson = File.Exists(uploadsPath) ? await File.ReadAllTextAsync(uploadsPath) : string.Empty;
+        Assert.Contains("https://upload.example/resumable/s1", savedJson);
+
+        // 2. Restart with UNMODIFIED plaintext -> loads Queued from uploads.json & reuses existing SessionUri + FileSalt
+        var queue2 = new UploadQueueManager(crypto, uploadsPath);
+        await queue2.LoadPendingAsync();
+        var provider2 = new ResumableStubProvider();
+
+        using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var run2 = queue2.RunAsync(id => id == "acc1" ? provider2 : null, () => masterKey, cts2.Token);
+        var task2 = queue2.GetTasks().Single();
+        while (task2.State is UploadState.Queued or UploadState.Uploading or UploadState.Paused)
+            await Task.Delay(25, cts2.Token);
+        cts2.Cancel();
+        try { await run2; } catch (OperationCanceledException) { }
+
+        Assert.Equal(UploadState.Completed, task2.State);
+        Assert.Equal("https://upload.example/resumable/s1", provider2.ReceivedExistingSessionUri);
+        Assert.Equal(task1.ResumableFileSaltBase64, provider2.LastAppProperties?["sora_salt"]);
+
+        // 3. Restart after plaintext tampering -> invalidates session & allocates fresh random salt
+        task1.State = UploadState.Queued;
+        await File.WriteAllTextAsync(uploadsPath, System.Text.Json.JsonSerializer.Serialize(new[] { task1 }));
+        plaintext1[0] ^= 0xFF;
+        await File.WriteAllBytesAsync(localFile, plaintext1);
+
+        var queue3 = new UploadQueueManager(crypto, uploadsPath);
+        await queue3.LoadPendingAsync();
+        var provider3 = new ResumableStubProvider();
+
+        using var cts3 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var run3 = queue3.RunAsync(id => id == "acc1" ? provider3 : null, () => masterKey, cts3.Token);
+        var task3 = queue3.GetTasks().Single();
+        while (task3.State is UploadState.Queued or UploadState.Uploading or UploadState.Paused)
+            await Task.Delay(25, cts3.Token);
+        cts3.Cancel();
+        try { await run3; } catch (OperationCanceledException) { }
+
+        Assert.Equal(UploadState.Completed, task3.State);
+        Assert.Null(provider3.ReceivedExistingSessionUri);
+        Assert.NotEqual(task1.ResumableFileSaltBase64, provider3.LastAppProperties?["sora_salt"]);
+    }
+
+    [Fact]
+    [Trait("Category", "CloudFilter")]
+    public async Task ApplyDeltaChanges_RemoteRenameAndMove_RemovesStalePlaceholders()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string mountDir = Path.Combine(_tempDir, "MountMove");
+        string moviesDir = Path.Combine(mountDir, "Movies");
+
+        var registrar = new SyncRootRegistrar();
+        await registrar.RegisterAsync(mountDir, "move-acc", "MoveTest");
+        var mock = new FlakyUploadProvider(0);
+        using var cache = new SoraDrive.Cache.DiskLruCacheManager(Path.Combine(_tempDir, "cache-move"));
+        var crypto = new SeekableAesGcmCrypto();
+        using var syncProvider = new CloudFilterSyncProvider(
+            mountDir,
+            mock,
+            new VirtualReadPipeline(cache, crypto),
+            new PlaceholderManager(crypto),
+            () => null);
+        syncProvider.Connect();
+
+        try
+        {
+            var configStore = new ConfigStore(Path.Combine(_tempDir, "config-move.json"));
+            var keyManager = new KeyManager(Path.Combine(_tempDir, "keystore-move.json"));
+            using var orch = new SoraSyncOrchestrator(configStore, keyManager);
+            await orch.InitializeAsync();
+
+            var acc = new CloudAccountConfig { AccountId = "acc1", ProviderId = "mock", DisplayName = "Mock" };
+
+            // Populate /Movies/clip.mp4
+            orch.ApplyDeltaChanges(acc, mountDir, mock,
+            [
+                new CloudDeltaChange("dir-movies", "root", false, new CloudItem
+                {
+                    Id = "dir-movies",
+                    Name = "Movies",
+                    ParentId = "root",
+                    IsFolder = true,
+                    Size = 0,
+                    CreatedTime = DateTimeOffset.UtcNow,
+                    ModifiedTime = DateTimeOffset.UtcNow
+                }),
+                new CloudDeltaChange("file-clip", "dir-movies", false, new CloudItem
+                {
+                    Id = "file-clip",
+                    Name = "clip.mp4",
+                    ParentId = "dir-movies",
+                    IsFolder = false,
+                    Size = 2048,
+                    CreatedTime = DateTimeOffset.UtcNow,
+                    ModifiedTime = DateTimeOffset.UtcNow
+                })
+            ]);
+
+            string oldPath = Path.Combine(moviesDir, "clip.mp4");
+            Assert.True(File.Exists(oldPath));
+
+            // 1. Remote rename in same folder: clip.mp4 -> teaser.mp4
+            orch.ApplyDeltaChanges(acc, mountDir, mock,
+            [
+                new CloudDeltaChange("file-clip", "dir-movies", false, new CloudItem
+                {
+                    Id = "file-clip",
+                    Name = "teaser.mp4",
+                    ParentId = "dir-movies",
+                    IsFolder = false,
+                    Size = 2048,
+                    CreatedTime = DateTimeOffset.UtcNow,
+                    ModifiedTime = DateTimeOffset.UtcNow
+                })
+            ]);
+
+            string renamedPath = Path.Combine(moviesDir, "teaser.mp4");
+            Assert.False(File.Exists(oldPath));
+            Assert.True(File.Exists(renamedPath));
+
+            // 2. Remote move to root: teaser.mp4 -> /teaser.mp4
+            orch.ApplyDeltaChanges(acc, mountDir, mock,
+            [
+                new CloudDeltaChange("file-clip", "root", false, new CloudItem
+                {
+                    Id = "file-clip",
+                    Name = "teaser.mp4",
+                    ParentId = "root",
+                    IsFolder = false,
+                    Size = 2048,
+                    CreatedTime = DateTimeOffset.UtcNow,
+                    ModifiedTime = DateTimeOffset.UtcNow
+                })
+            ]);
+
+            string movedRootPath = Path.Combine(mountDir, "teaser.mp4");
+            Assert.False(File.Exists(renamedPath));
+            Assert.True(File.Exists(movedRootPath));
+            Assert.Single(orch.SearchRemoteIndex("teaser"));
+            Assert.Equal(movedRootPath, orch.SearchRemoteIndex("teaser")[0].LocalPath);
+
+            // 3. Remote move into an unopened/unpopulated folder -> stale local placeholder disappears
+            orch.ApplyDeltaChanges(acc, mountDir, mock,
+            [
+                new CloudDeltaChange("file-clip", "unopened-dir", false, new CloudItem
+                {
+                    Id = "file-clip",
+                    Name = "teaser.mp4",
+                    ParentId = "unopened-dir",
+                    IsFolder = false,
+                    Size = 2048,
+                    CreatedTime = DateTimeOffset.UtcNow,
+                    ModifiedTime = DateTimeOffset.UtcNow
+                })
+            ]);
+
+            Assert.False(File.Exists(movedRootPath));
+            Assert.Empty(orch.SearchRemoteIndex("teaser"));
+        }
+        finally
+        {
+            syncProvider.Dispose();
+            registrar.Unregister(mountDir, "move-acc");
+        }
+    }
+
+    private sealed class ResumableStubProvider(Action? abortOnUpload = null) : IResumableCloudProvider
+    {
+        public string? ReceivedExistingSessionUri { get; private set; }
+        public IReadOnlyDictionary<string, string>? LastAppProperties { get; private set; }
+        public byte[]? LastUploadedBytes { get; private set; }
+
+        public string ProviderId => "mock-resumable";
+        public string AccountId => "acc1";
+        public string DisplayName => "MockResumable";
+
+        public Task<bool> AuthenticateAsync(CancellationToken ct = default) => Task.FromResult(true);
+        public Task<bool> IsAuthenticatedAsync(CancellationToken ct = default) => Task.FromResult(true);
+        public Task RevokeAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task<CloudItem> GetRootAsync(CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<CloudItem>> ListFolderAsync(string folderId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<CloudItem>>([]);
+        public Task<CloudItem?> GetMetadataAsync(string fileId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<byte[]> ReadRangeAsync(string fileId, long offset, int length, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<CloudItem> UploadAsync(string parentFolderId, string fileName, Stream content, long totalLength, IReadOnlyDictionary<string, string>? appProperties = null, IProgress<long>? progress = null, CancellationToken ct = default)
+            => UploadResumableAsync(parentFolderId, fileName, content, totalLength, null, null, null, appProperties, progress, ct);
+        public Task<CloudItem> CreateFolderAsync(string parentFolderId, string folderName, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task DeleteAsync(string fileId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<CloudItem> MoveOrRenameAsync(string fileId, string? newParentId, string? newName, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<string?> CreateShareLinkAsync(string fileId, CancellationToken ct = default) => throw new NotImplementedException();
+
+        public async Task<CloudItem> UploadResumableAsync(
+            string parentFolderId,
+            string fileName,
+            Stream content,
+            long totalLength,
+            string? existingRemoteFileId,
+            string? existingSessionUri,
+            Action<ResumableUploadState>? onSessionUpdated,
+            IReadOnlyDictionary<string, string>? appProperties = null,
+            IProgress<long>? progress = null,
+            CancellationToken ct = default)
+        {
+            ReceivedExistingSessionUri = existingSessionUri;
+            LastAppProperties = appProperties;
+
+            string sessionUri = existingSessionUri ?? "https://upload.example/resumable/s1";
+            onSessionUpdated?.Invoke(new ResumableUploadState(sessionUri, 16 * 1024));
+
+            abortOnUpload?.Invoke();
+
+            using var ms = new MemoryStream();
+            await content.CopyToAsync(ms, ct);
+            LastUploadedBytes = ms.ToArray();
+            onSessionUpdated?.Invoke(new ResumableUploadState(sessionUri, totalLength));
+            progress?.Report(totalLength);
+
+            return new CloudItem
+            {
+                Id = "resumed-remote-id",
+                Name = fileName,
+                ParentId = parentFolderId,
+                IsFolder = false,
+                Size = totalLength,
+                IsEncrypted = true,
+                CreatedTime = DateTimeOffset.UtcNow,
+                ModifiedTime = DateTimeOffset.UtcNow
+            };
+        }
+    }
 }

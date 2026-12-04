@@ -13,7 +13,7 @@ namespace SoraDrive.CloudProviders.OneDrive;
 /// Microsoft OneDrive provider built on Microsoft Graph REST API v1.0 with
 /// byte-range streaming, chunked upload sessions, in-place updates, and /delta sync.
 /// </summary>
-public sealed class OneDriveProvider : ICloudProvider
+public sealed class OneDriveProvider : IResumableCloudProvider
 {
     private const string GraphDriveBase = "https://graph.microsoft.com/v1.0/me/drive";
     private const long SimpleUploadLimitBytes = 4 * 1024 * 1024;
@@ -48,12 +48,22 @@ public sealed class OneDriveProvider : ICloudProvider
 
     public async Task<bool> AuthenticateAsync(CancellationToken ct = default)
     {
+        var existing = await _tokenStore.LoadAsync(AccountId, ct);
+        if (existing is not null && !string.IsNullOrEmpty(existing.RefreshToken))
+        {
+            await _oauth.GetValidAccessTokenAsync(AccountId, _clientId, _clientSecret, ct);
+            return true;
+        }
+
         await _oauth.AuthorizeInteractiveAsync(AccountId, _clientId, _clientSecret, ct);
         return true;
     }
 
     public async Task<bool> IsAuthenticatedAsync(CancellationToken ct = default)
-        => await _tokenStore.LoadAsync(AccountId, ct) is not null;
+    {
+        var existing = await _tokenStore.LoadAsync(AccountId, ct);
+        return existing is not null && (!existing.IsExpired || !string.IsNullOrEmpty(existing.RefreshToken));
+    }
 
     public Task RevokeAsync(CancellationToken ct = default)
         => _tokenStore.DeleteAsync(AccountId, ct);
@@ -132,17 +142,7 @@ public sealed class OneDriveProvider : ICloudProvider
         IReadOnlyDictionary<string, string>? appProperties = null,
         IProgress<long>? progress = null,
         CancellationToken ct = default)
-    {
-        string simpleUrl = parentFolderId == "root"
-            ? $"{GraphDriveBase}/root:/{Uri.EscapeDataString(fileName)}:/content"
-            : $"{GraphDriveBase}/items/{Uri.EscapeDataString(parentFolderId)}:/{Uri.EscapeDataString(fileName)}:/content";
-
-        string sessionUrl = parentFolderId == "root"
-            ? $"{GraphDriveBase}/root:/{Uri.EscapeDataString(fileName)}:/createUploadSession"
-            : $"{GraphDriveBase}/items/{Uri.EscapeDataString(parentFolderId)}:/{Uri.EscapeDataString(fileName)}:/createUploadSession";
-
-        return UploadCoreAsync(simpleUrl, sessionUrl, parentFolderId, content, totalLength, progress, ct);
-    }
+        => UploadResumableAsync(parentFolderId, fileName, content, totalLength, null, null, null, appProperties, progress, ct);
 
     public Task<CloudItem> UpdateFileAsync(
         string fileId,
@@ -152,10 +152,34 @@ public sealed class OneDriveProvider : ICloudProvider
         IReadOnlyDictionary<string, string>? appProperties = null,
         IProgress<long>? progress = null,
         CancellationToken ct = default)
+        => UploadResumableAsync("root", fileName, content, totalLength, fileId, null, null, appProperties, progress, ct);
+
+    public Task<CloudItem> UploadResumableAsync(
+        string parentFolderId,
+        string fileName,
+        Stream content,
+        long totalLength,
+        string? existingRemoteFileId,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
+        IReadOnlyDictionary<string, string>? appProperties = null,
+        IProgress<long>? progress = null,
+        CancellationToken ct = default)
     {
-        string simpleUrl = $"{GraphDriveBase}/items/{Uri.EscapeDataString(fileId)}/content";
-        string sessionUrl = $"{GraphDriveBase}/items/{Uri.EscapeDataString(fileId)}/createUploadSession";
-        return UploadCoreAsync(simpleUrl, sessionUrl, "root", content, totalLength, progress, ct);
+        bool isUpdate = !string.IsNullOrEmpty(existingRemoteFileId);
+        string simpleUrl = isUpdate
+            ? $"{GraphDriveBase}/items/{Uri.EscapeDataString(existingRemoteFileId!)}/content"
+            : parentFolderId == "root"
+                ? $"{GraphDriveBase}/root:/{Uri.EscapeDataString(fileName)}:/content"
+                : $"{GraphDriveBase}/items/{Uri.EscapeDataString(parentFolderId)}:/{Uri.EscapeDataString(fileName)}:/content";
+
+        string sessionUrl = isUpdate
+            ? $"{GraphDriveBase}/items/{Uri.EscapeDataString(existingRemoteFileId!)}/createUploadSession"
+            : parentFolderId == "root"
+                ? $"{GraphDriveBase}/root:/{Uri.EscapeDataString(fileName)}:/createUploadSession"
+                : $"{GraphDriveBase}/items/{Uri.EscapeDataString(parentFolderId)}:/{Uri.EscapeDataString(fileName)}:/createUploadSession";
+
+        return UploadCoreAsync(simpleUrl, sessionUrl, isUpdate ? "root" : parentFolderId, content, totalLength, existingSessionUri, onSessionUpdated, progress, ct);
     }
 
     private async Task<CloudItem> UploadCoreAsync(
@@ -164,10 +188,12 @@ public sealed class OneDriveProvider : ICloudProvider
         string fallbackParentId,
         Stream content,
         long totalLength,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
         IProgress<long>? progress,
         CancellationToken ct)
     {
-        if (totalLength <= SimpleUploadLimitBytes)
+        if (totalLength <= SimpleUploadLimitBytes && string.IsNullOrEmpty(existingSessionUri))
         {
             byte[] data = new byte[Math.Max(0, (int)totalLength)];
             int read = 0;
@@ -195,23 +221,52 @@ public sealed class OneDriveProvider : ICloudProvider
             return MapItem(dto!, dto!.ParentReference?.Id ?? fallbackParentId);
         }
 
-        string sessionPayload = JsonSerializer.Serialize(new
-        {
-            item = new Dictionary<string, object> { ["@microsoft.graph.conflictBehavior"] = "replace" }
-        });
+        Uri? uploadUri = null;
+        long uploaded = 0;
 
-        using var sessionResp = await SendAuthorizedAsync(() => new HttpRequestMessage(HttpMethod.Post, sessionUrl)
+        if (!string.IsNullOrEmpty(existingSessionUri) && Uri.TryCreate(existingSessionUri, UriKind.Absolute, out var savedUri))
         {
-            Content = new StringContent(sessionPayload, Encoding.UTF8, "application/json")
-        }, ct);
-        sessionResp.EnsureSuccessStatusCode();
+            using var statusResp = await _httpClient.GetAsync(savedUri, ct);
+            if (statusResp.IsSuccessStatusCode)
+            {
+                var statusDto = await JsonSerializer.DeserializeAsync<GraphUploadSessionDto>(
+                    await statusResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+                uploadUri = savedUri;
+                uploaded = ParseNextExpectedRange(statusDto?.NextExpectedRanges, totalLength);
+            }
+            else if (statusResp.StatusCode is not (HttpStatusCode.NotFound or HttpStatusCode.Gone))
+            {
+                statusResp.EnsureSuccessStatusCode();
+            }
+        }
 
-        var sessionDto = await JsonSerializer.DeserializeAsync<GraphUploadSessionDto>(
-            await sessionResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct)!;
-        Uri uploadUri = new(sessionDto!.UploadUrl);
+        if (uploadUri is null)
+        {
+            string sessionPayload = JsonSerializer.Serialize(new
+            {
+                item = new Dictionary<string, object> { ["@microsoft.graph.conflictBehavior"] = "replace" }
+            });
+
+            using var sessionResp = await SendAuthorizedAsync(() => new HttpRequestMessage(HttpMethod.Post, sessionUrl)
+            {
+                Content = new StringContent(sessionPayload, Encoding.UTF8, "application/json")
+            }, ct);
+            sessionResp.EnsureSuccessStatusCode();
+
+            var sessionDto = await JsonSerializer.DeserializeAsync<GraphUploadSessionDto>(
+                await sessionResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct)!;
+            uploadUri = new(sessionDto!.UploadUrl);
+            uploaded = 0;
+            onSessionUpdated?.Invoke(new ResumableUploadState(uploadUri.ToString(), 0));
+        }
+        else if (uploaded > 0)
+        {
+            await AdvanceStreamAsync(content, uploaded, ct);
+            onSessionUpdated?.Invoke(new ResumableUploadState(uploadUri.ToString(), uploaded));
+            progress?.Report(uploaded);
+        }
 
         byte[] buffer = new byte[UploadChunkBytes];
-        long uploaded = 0;
         GraphDriveItemDto? finalDto = null;
 
         while (uploaded < totalLength)
@@ -243,6 +298,7 @@ public sealed class OneDriveProvider : ICloudProvider
 
             putResp.EnsureSuccessStatusCode();
             uploaded += read;
+            onSessionUpdated?.Invoke(new ResumableUploadState(uploadUri.ToString(), uploaded));
             progress?.Report(uploaded);
 
             if (putResp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
@@ -255,6 +311,39 @@ public sealed class OneDriveProvider : ICloudProvider
         return finalDto is not null
             ? MapItem(finalDto, finalDto.ParentReference?.Id ?? fallbackParentId)
             : throw new InvalidOperationException("OneDrive upload completed without item metadata response.");
+    }
+
+    private static long ParseNextExpectedRange(IReadOnlyList<string>? ranges, long totalLength)
+    {
+        if (ranges is null || ranges.Count == 0)
+            return 0;
+
+        string first = ranges[0];
+        int dash = first.IndexOf('-');
+        string startPart = dash >= 0 ? first[..dash] : first;
+        if (long.TryParse(startPart, out long start))
+            return Math.Clamp(start, 0, totalLength);
+        return 0;
+    }
+
+    private static async Task AdvanceStreamAsync(Stream stream, long offset, CancellationToken ct)
+    {
+        if (offset <= 0) return;
+        if (stream.CanSeek)
+        {
+            stream.Position = offset;
+            return;
+        }
+
+        byte[] discard = new byte[Math.Min(65536, (int)offset)];
+        long remaining = offset;
+        while (remaining > 0)
+        {
+            int read = await stream.ReadAsync(discard.AsMemory(0, (int)Math.Min(discard.Length, remaining)), ct);
+            if (read == 0)
+                throw new EndOfStreamException("Upload source stream ended before expected resume offset.");
+            remaining -= read;
+        }
     }
 
     public async Task<CloudItem> CreateFolderAsync(string parentFolderId, string folderName, CancellationToken ct = default)
@@ -466,6 +555,7 @@ public sealed class OneDriveProvider : ICloudProvider
     private sealed class GraphUploadSessionDto
     {
         [JsonPropertyName("uploadUrl")] public string UploadUrl { get; set; } = string.Empty;
+        [JsonPropertyName("nextExpectedRanges")] public List<string>? NextExpectedRanges { get; set; }
     }
 
     private sealed class GraphCreateLinkResponse

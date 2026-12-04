@@ -34,6 +34,7 @@ public sealed class CloudFilterSyncProvider : IDisposable
 
     public event Action<string>? FileAccessed;
     public event Action<string>? ErrorOccurred;
+    public event Action<string>? ReauthRequired;
     public event Action<int, long>? PlaceholdersPopulated;
     public event Action<string, string, long, long>? HydrationTrace;
 
@@ -164,6 +165,8 @@ public sealed class CloudFilterSyncProvider : IDisposable
         try
         {
             const int chunkStep = 4 * 1024 * 1024;
+            long progressTotal = Math.Max(1L, reqLength);
+            PInvoke.CfReportProviderProgress(infoCopy.ConnectionKey, infoCopy.TransferKey, progressTotal, 0);
 
             while (remaining > 0 && !cts.Token.IsCancellationRequested)
             {
@@ -192,12 +195,22 @@ public sealed class CloudFilterSyncProvider : IDisposable
                 HydrationTrace?.Invoke("TransferChunk", filePath, cursor, data.Length);
                 cursor += data.Length;
                 remaining -= data.Length;
+
+                long completedProgress = Math.Min(progressTotal, cursor - reqOffset);
+                PInvoke.CfReportProviderProgress(infoCopy.ConnectionKey, infoCopy.TransferKey, progressTotal, completedProgress);
             }
 
             if (remaining > 0)
             {
                 CompleteTransferFailure(infoCopy, cursor, remaining);
             }
+        }
+        catch (CloudReauthRequiredException ex)
+        {
+            ReauthRequired?.Invoke(ex.Message);
+            ErrorOccurred?.Invoke($"Hydration failed for {filePath}: {ex.Message}");
+            if (remaining > 0)
+                CompleteTransferFailure(infoCopy, cursor, remaining);
         }
         catch (Exception ex)
         {
@@ -252,6 +265,12 @@ public sealed class CloudFilterSyncProvider : IDisposable
 
             CompleteTransferPlaceholders(infoCopy, success: true);
         }
+        catch (CloudReauthRequiredException ex)
+        {
+            ReauthRequired?.Invoke(ex.Message);
+            ErrorOccurred?.Invoke($"Placeholder listing failed: {ex.Message}");
+            CompleteTransferPlaceholders(infoCopy, success: false);
+        }
         catch (Exception ex)
         {
             ErrorOccurred?.Invoke($"Placeholder listing failed: {ex.Message}");
@@ -281,6 +300,12 @@ public sealed class CloudFilterSyncProvider : IDisposable
         {
             await _cloudProvider.DeleteAsync(fileId);
             AckDelete(infoCopy, success: true);
+        }
+        catch (CloudReauthRequiredException ex)
+        {
+            ReauthRequired?.Invoke(ex.Message);
+            ErrorOccurred?.Invoke($"Remote delete failed: {ex.Message}");
+            AckDelete(infoCopy, success: false);
         }
         catch (Exception ex)
         {
@@ -330,6 +355,12 @@ public sealed class CloudFilterSyncProvider : IDisposable
 
             await _cloudProvider.MoveOrRenameAsync(identity.FileId, newParentId, remoteName);
             AckRename(infoCopy, success: true);
+        }
+        catch (CloudReauthRequiredException ex)
+        {
+            ReauthRequired?.Invoke(ex.Message);
+            ErrorOccurred?.Invoke($"Remote rename/move failed: {ex.Message}");
+            AckRename(infoCopy, success: false);
         }
         catch (Exception ex)
         {

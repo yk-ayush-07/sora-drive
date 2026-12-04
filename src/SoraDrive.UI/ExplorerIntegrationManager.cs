@@ -19,12 +19,22 @@ public static class ExplorerIntegrationManager
     private const string DirectoryBackgroundShellMenuSubKey = @"Software\Classes\Directory\Background\shell\SoraDrive";
     private const string ClsidSubKey = $@"Software\Classes\CLSID\{SidebarClsid}";
     private const string NameSpaceSubKey = $@"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{SidebarClsid}";
+    private const string MyComputerNameSpaceSubKey = $@"Software\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace\{SidebarClsid}";
     private const string HideDesktopKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel";
     private const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "SoraDrive";
 
+    private const uint DddRemoveDefinition = 0x00000002;
+    private const uint DddExactMatchOnRemove = 0x00000004;
+
     [DllImport("shell32.dll")]
     private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool DefineDosDeviceW(uint dwFlags, string lpDeviceName, string? lpTargetPath);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint QueryDosDeviceW(string lpDeviceName, [Out] char[] lpTargetPath, uint ucchMax);
 
     public static bool IsExplorerIntegrated()
     {
@@ -33,6 +43,12 @@ public static class ExplorerIntegrationManager
         using var dirMenu = Registry.CurrentUser.OpenSubKey(DirectoryShellMenuSubKey);
         using var bgMenu = Registry.CurrentUser.OpenSubKey(DirectoryBackgroundShellMenuSubKey);
         return clsid is not null && fileMenu is not null && dirMenu is not null && bgMenu is not null;
+    }
+
+    public static bool IsThisPcIntegrated()
+    {
+        using var mcNs = Registry.CurrentUser.OpenSubKey(MyComputerNameSpaceSubKey);
+        return mcNs is not null;
     }
 
     public static void RegisterExplorerIntegration(string syncRootPath, string exePath)
@@ -76,6 +92,9 @@ public static class ExplorerIntegrationManager
 
         using (var ns = Registry.CurrentUser.CreateSubKey(NameSpaceSubKey))
             ns.SetValue(null, "Sora Drive");
+
+        using (var mcNs = Registry.CurrentUser.CreateSubKey(MyComputerNameSpaceSubKey))
+            mcNs.SetValue(null, "Sora Drive");
 
         using (var hide = Registry.CurrentUser.CreateSubKey(HideDesktopKey))
             hide.SetValue(SidebarClsid, 1, RegistryValueKind.DWord);
@@ -140,6 +159,7 @@ public static class ExplorerIntegrationManager
         Registry.CurrentUser.DeleteSubKeyTree(DirectoryShellMenuSubKey, throwOnMissingSubKey: false);
         Registry.CurrentUser.DeleteSubKeyTree(DirectoryBackgroundShellMenuSubKey, throwOnMissingSubKey: false);
         Registry.CurrentUser.DeleteSubKeyTree(NameSpaceSubKey, throwOnMissingSubKey: false);
+        Registry.CurrentUser.DeleteSubKeyTree(MyComputerNameSpaceSubKey, throwOnMissingSubKey: false);
         Registry.CurrentUser.DeleteSubKeyTree(ClsidSubKey, throwOnMissingSubKey: false);
         CleanupLegacyWinRtSidebarEntries(targetSyncRoot: null);
 
@@ -198,5 +218,79 @@ public static class ExplorerIntegrationManager
             run.SetValue(RunValueName, $"\"{exePath}\" --minimized");
         else
             run.DeleteValue(RunValueName, throwOnMissingValue: false);
+    }
+
+    public static string? ApplyVirtualDriveLetter(string? previousLetter, string? newLetter, string syncRootPath)
+    {
+        string normSyncRoot = Path.GetFullPath(syncRootPath).TrimEnd('\\');
+        Directory.CreateDirectory(normSyncRoot);
+
+        string? oldNorm = NormalizeDriveLetter(previousLetter);
+        string? newNorm = NormalizeDriveLetter(newLetter);
+
+        if (!string.IsNullOrEmpty(oldNorm) && !string.Equals(oldNorm, newNorm, StringComparison.OrdinalIgnoreCase))
+            RemoveVirtualDriveLetter(oldNorm, normSyncRoot);
+
+        if (string.IsNullOrEmpty(newNorm))
+            return null;
+
+        string deviceName = $"{newNorm}:";
+        string expectedNtPrefix = $@"\??\{normSyncRoot}";
+        string? currentTarget = TryQueryDosDevice(deviceName);
+        if (!string.IsNullOrEmpty(currentTarget) &&
+            !string.Equals(currentTarget.TrimEnd('\\'), expectedNtPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Drive {deviceName} is already mapped on this system.");
+        }
+
+        if (!DefineDosDeviceW(0, deviceName, normSyncRoot))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException($"Could not assign virtual drive {deviceName} (Win32 error {err}).");
+        }
+
+        SHChangeNotify(0x08000000 /* SHCNE_ASSOCCHANGED */, 0, IntPtr.Zero, IntPtr.Zero);
+        return newNorm;
+    }
+
+    public static void RemoveVirtualDriveLetter(string? driveLetter, string syncRootPath)
+    {
+        string? norm = NormalizeDriveLetter(driveLetter);
+        if (string.IsNullOrEmpty(norm)) return;
+
+        string normSyncRoot = Path.GetFullPath(syncRootPath).TrimEnd('\\');
+        string deviceName = $"{norm}:";
+        string? currentTarget = TryQueryDosDevice(deviceName);
+        if (!string.IsNullOrEmpty(currentTarget) &&
+            currentTarget.TrimEnd('\\').Equals($@"\??\{normSyncRoot}", StringComparison.OrdinalIgnoreCase))
+        {
+            DefineDosDeviceW(DddRemoveDefinition | DddExactMatchOnRemove, deviceName, normSyncRoot);
+            SHChangeNotify(0x08000000 /* SHCNE_ASSOCCHANGED */, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
+    public static string? NormalizeDriveLetter(string? letter)
+    {
+        if (string.IsNullOrWhiteSpace(letter))
+            return null;
+
+        string trimmed = letter.Trim().TrimEnd(':', '\\');
+        if (trimmed.Length != 1)
+            return null;
+
+        char ch = char.ToUpperInvariant(trimmed[0]);
+        if (ch is < 'D' or > 'Z')
+            return null;
+
+        return ch.ToString();
+    }
+
+    private static string? TryQueryDosDevice(string deviceName)
+    {
+        char[] buf = new char[1024];
+        uint count = QueryDosDeviceW(deviceName, buf, (uint)buf.Length);
+        if (count == 0) return null;
+        int end = Array.IndexOf(buf, '\0');
+        return end > 0 ? new string(buf, 0, end) : new string(buf, 0, (int)count).TrimEnd('\0');
     }
 }

@@ -9,6 +9,7 @@ CfCreatePlaceholders
 CfUpdatePlaceholder
 CfConvertToPlaceholder
 CfExecute
+CfReportProviderProgress
 CfDehydratePlaceholder
 CfHydratePlaceholder
 CfGetPlaceholderInfo

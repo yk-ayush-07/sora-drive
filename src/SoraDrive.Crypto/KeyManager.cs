@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -23,6 +24,7 @@ public sealed record KeyStoreRecord
 public sealed class KeyManager
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly ConcurrentDictionary<string, object> FileLocks = new(StringComparer.OrdinalIgnoreCase);
 
     public string KeyStorePath { get; }
 
@@ -83,7 +85,25 @@ public sealed class KeyManager
 
         var dir = Path.GetDirectoryName(KeyStorePath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllText(KeyStorePath, JsonSerializer.Serialize(record, JsonOptions));
+        string json = JsonSerializer.Serialize(record, JsonOptions);
+
+        lock (GetPathLock())
+        {
+            string tmp = $"{KeyStorePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tmp, json, Encoding.UTF8);
+                File.Move(tmp, KeyStorePath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tmp))
+                {
+                    try { File.Delete(tmp); }
+                    catch { }
+                }
+            }
+        }
     }
 
     public byte[] UnlockWithPassphrase(string passphrase)
@@ -91,7 +111,7 @@ public sealed class KeyManager
         if (!File.Exists(KeyStorePath))
             throw new FileNotFoundException("Keystore does not exist.", KeyStorePath);
 
-        var record = JsonSerializer.Deserialize<KeyStoreRecord>(File.ReadAllText(KeyStorePath))
+        var record = ReadRecord()
                      ?? throw new InvalidDataException("Corrupt keystore file.");
 
         byte[] salt = Convert.FromBase64String(record.ArgonSaltBase64);
@@ -113,13 +133,28 @@ public sealed class KeyManager
         if (!OperatingSystem.IsWindows() || !File.Exists(KeyStorePath))
             return null;
 
-        var record = JsonSerializer.Deserialize<KeyStoreRecord>(File.ReadAllText(KeyStorePath));
+        var record = ReadRecord();
         if (string.IsNullOrEmpty(record?.DpapiSessionKeyBase64))
             return null;
 
         byte[] protectedBytes = Convert.FromBase64String(record.DpapiSessionKeyBase64);
         return ProtectedData.Unprotect(protectedBytes, null, DataProtectionScope.CurrentUser);
     }
+
+    private KeyStoreRecord? ReadRecord()
+    {
+        lock (GetPathLock())
+        {
+            if (!File.Exists(KeyStorePath))
+                return null;
+
+            using var fs = new FileStream(KeyStorePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return JsonSerializer.Deserialize<KeyStoreRecord>(fs);
+        }
+    }
+
+    private object GetPathLock()
+        => FileLocks.GetOrAdd(Path.GetFullPath(KeyStorePath), _ => new object());
 
     /// <summary>
     /// Re-wraps the existing 256-bit Master Key under a new passphrase without changing

@@ -20,6 +20,7 @@ public sealed record CloudAccountConfig
     public string? SyncRootSubfolder { get; init; }
     public string? DeltaCursor { get; set; }
     public bool EncryptUploadsByDefault { get; init; } = true;
+    public bool EncryptFolderNames { get; init; } = false;
 }
 
 public sealed record SoraDriveConfig
@@ -32,6 +33,7 @@ public sealed record SoraDriveConfig
     public bool EncryptionEnabled { get; init; } = true;
     public bool IsSyncPaused { get; init; }
     public bool EnableVideoBackdrop { get; init; } = true;
+    public string? VirtualDriveLetter { get; init; }
     public string? UpdateManifestUrl { get; init; }
     public List<CloudAccountConfig> Accounts { get; init; } = [];
 }
@@ -66,9 +68,12 @@ public sealed record UploadTaskItem
     public required string FileName { get; init; }
     public bool Encrypt { get; init; }
     public bool DeleteSourceOnSuccess { get; init; }
-    public long TotalBytes { get; init; }
+    public long TotalBytes { get; set; }
     public long UploadedBytes { get; set; }
+    public long ResumableCommittedBytes { get; set; }
     public string? ResumableSessionUri { get; set; }
+    public string? ResumableFileSaltBase64 { get; set; }
+    public string? SourceFingerprintSha256 { get; set; }
     public UploadState State { get; set; } = UploadState.Queued;
     public string? ErrorMessage { get; set; }
 }

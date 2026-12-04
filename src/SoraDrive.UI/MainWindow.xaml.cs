@@ -285,6 +285,7 @@ public partial class MainWindow : Window
         }
 
         SyncRootPathBox.Text = _orchestrator.CurrentConfig.SyncRootPath;
+        SyncDriveLetterSelection();
         bool integrated = _cachedExplorerIntegrated;
         ExplorerStatusBadge.Text = integrated ? "Integrated (Sidebar + Menu)" : "Not Registered";
         ToggleExplorerBtn.Content = integrated
@@ -307,6 +308,7 @@ public partial class MainWindow : Window
         {
             var quota = _orchestrator.GetAccountQuota(a.AccountId);
             var (pct, leftText, rightText, barBrush) = FormatStorageSummary(quota);
+            bool needsReauth = _orchestrator.IsAccountNeedsReauth(a.AccountId);
 
             totalAllUsed += quota.UsedBytes;
             if (quota.TotalBytes is > 0)
@@ -323,6 +325,7 @@ public partial class MainWindow : Window
                 ProviderBadge = FormatProviderBadge(a.ProviderId),
                 BadgeBackground = FormatProviderTint(a.ProviderId),
                 Subtitle = $"{_orchestrator.GetAccountSyncState(a.AccountId)} · Encrypt: {(a.EncryptUploadsByDefault ? "On" : "Off")}",
+                ReauthVisibility = needsReauth ? Visibility.Visible : Visibility.Collapsed,
                 StoragePercent = pct,
                 StorageLeft = leftText,
                 StorageRight = rightText,
@@ -386,7 +389,22 @@ public partial class MainWindow : Window
         _suppressEvents = false;
     }
 
-    private void VaultAction_Click(object sender, RoutedEventArgs e)
+    private void SyncDriveLetterSelection()
+    {
+        if (DriveLetterCombo is null) return;
+        string current = ExplorerIntegrationManager.NormalizeDriveLetter(_orchestrator.CurrentConfig.VirtualDriveLetter) ?? string.Empty;
+        foreach (ComboBoxItem item in DriveLetterCombo.Items)
+        {
+            if (string.Equals(item.Tag?.ToString() ?? string.Empty, current, StringComparison.OrdinalIgnoreCase))
+            {
+                DriveLetterCombo.SelectedItem = item;
+                return;
+            }
+        }
+        DriveLetterCombo.SelectedIndex = 0;
+    }
+
+    private async void VaultAction_Click(object sender, RoutedEventArgs e)
     {
         string pass = VaultPassphraseBox.Password;
         if (string.IsNullOrWhiteSpace(pass))
@@ -395,17 +413,21 @@ public partial class MainWindow : Window
             return;
         }
 
+        VaultActionButton.IsEnabled = false;
+        object? originalLabel = VaultActionButton.Content;
+        bool initializing = !_orchestrator.HasMasterKey;
+        VaultActionButton.Content = initializing ? "Creating key..." : "Unlocking...";
         try
         {
-            if (!_orchestrator.HasMasterKey)
+            if (initializing)
             {
-                string words24 = _orchestrator.InitializeNewVault(pass, rememberWithDpapi: true);
+                string words24 = await Task.Run(() => _orchestrator.InitializeNewVault(pass, rememberWithDpapi: true));
                 RecoveryPhraseBox.Text = $"SAVE THESE 24 RECOVERY WORDS:\n{words24}";
                 RecoveryPhraseBox.Visibility = Visibility.Visible;
             }
             else
             {
-                _orchestrator.UnlockVault(pass);
+                await Task.Run(() => _orchestrator.UnlockVault(pass));
             }
             VaultPassphraseBox.Clear();
             RefreshUi();
@@ -414,6 +436,15 @@ public partial class MainWindow : Window
         {
             System.Windows.MessageBox.Show($"Vault error: {ex.Message}", "Sora Drive Vault",
                 MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            if (VaultActionButton.IsLoaded)
+            {
+                VaultActionButton.IsEnabled = true;
+                VaultActionButton.Content = originalLabel;
+                RefreshUi();
+            }
         }
     }
 
@@ -424,7 +455,7 @@ public partial class MainWindow : Window
             : Visibility.Visible;
     }
 
-    private void ChangePassphrase_Click(object sender, RoutedEventArgs e)
+    private async void ChangePassphrase_Click(object sender, RoutedEventArgs e)
     {
         string cur = CurrentPassBox.Password;
         string next = NewPassBox.Password;
@@ -434,9 +465,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        var btn = sender as System.Windows.Controls.Button;
+        object? orig = btn?.Content;
+        if (btn is not null) { btn.IsEnabled = false; btn.Content = "Updating..."; }
         try
         {
-            _orchestrator.ChangeVaultPassphrase(cur, next, rememberWithDpapi: true);
+            await Task.Run(() => _orchestrator.ChangeVaultPassphrase(cur, next, rememberWithDpapi: true));
             CurrentPassBox.Clear();
             NewPassBox.Clear();
             ChangePassPanel.Visibility = Visibility.Collapsed;
@@ -448,6 +482,10 @@ public partial class MainWindow : Window
             System.Windows.MessageBox.Show($"Passphrase change failed: {ex.Message}", "Sora Drive Vault",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
+        finally
+        {
+            if (btn is not null) { btn.Content = orig; btn.IsEnabled = true; }
+        }
     }
 
     private void ToggleRecoveryPanel_Click(object sender, RoutedEventArgs e)
@@ -457,7 +495,7 @@ public partial class MainWindow : Window
             : Visibility.Visible;
     }
 
-    private void RecoverVault_Click(object sender, RoutedEventArgs e)
+    private async void RecoverVault_Click(object sender, RoutedEventArgs e)
     {
         string words = RecoveryWordsInput.Text.Trim();
         string newPass = RecoveryNewPassBox.Password;
@@ -467,9 +505,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        var btn = sender as System.Windows.Controls.Button;
+        object? orig = btn?.Content;
+        if (btn is not null) { btn.IsEnabled = false; btn.Content = "Recovering..."; }
         try
         {
-            _orchestrator.RecoverVaultFromBip39(words, newPass, rememberWithDpapi: true);
+            await Task.Run(() => _orchestrator.RecoverVaultFromBip39(words, newPass, rememberWithDpapi: true));
             RecoveryWordsInput.Clear();
             RecoveryNewPassBox.Clear();
             RecoveryInputPanel.Visibility = Visibility.Collapsed;
@@ -480,6 +521,10 @@ public partial class MainWindow : Window
         {
             System.Windows.MessageBox.Show($"Recovery failed: {ex.Message}", "Sora Drive Vault",
                 MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            if (btn is not null) { btn.Content = orig; btn.IsEnabled = true; }
         }
     }
 
@@ -511,6 +556,32 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             System.Windows.MessageBox.Show($"Cannot set Sync Root: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void ApplyDriveLetter_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string? previous = _orchestrator.CurrentConfig.VirtualDriveLetter;
+            string? selectedTag = (DriveLetterCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString();
+            string? applied = ExplorerIntegrationManager.ApplyVirtualDriveLetter(
+                previous,
+                selectedTag,
+                _orchestrator.CurrentConfig.SyncRootPath);
+
+            await _orchestrator.UpdateVirtualDriveLetterAsync(applied);
+            RefreshUi();
+
+            string msg = applied is null
+                ? "Virtual drive letter unmounted cleanly."
+                : $"Sora Drive is now mounted at {applied}:\\ in This PC (effective immediately for this Windows session).";
+            System.Windows.MessageBox.Show(msg, "Sora Drive");
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Virtual drive error: {ex.Message}", "Sora Drive",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -641,7 +712,12 @@ public partial class MainWindow : Window
         await RunConnectAsync(
             sender,
             "Waiting for browser sign-in...",
-            () => _orchestrator.AddGoogleDriveAccountAsync(displayName, clientId, secret, EncryptUploadsCheck.IsChecked == true),
+            () => _orchestrator.AddGoogleDriveAccountAsync(
+                displayName,
+                clientId,
+                secret,
+                EncryptUploadsCheck.IsChecked == true,
+                GoogleEncryptFoldersCheck.IsChecked == true),
             $"Connected '{displayName}'! Files are now visible in your SoraDrive folder.");
     }
 
@@ -662,7 +738,12 @@ public partial class MainWindow : Window
         await RunConnectAsync(
             sender,
             "Waiting for browser sign-in...",
-            () => _orchestrator.AddDropboxAccountAsync(displayName, appKey, appSecret, DropboxEncryptCheck.IsChecked == true),
+            () => _orchestrator.AddDropboxAccountAsync(
+                displayName,
+                appKey,
+                appSecret,
+                DropboxEncryptCheck.IsChecked == true,
+                DropboxEncryptFoldersCheck.IsChecked == true),
             $"Connected '{displayName}'! Files are now visible in your SoraDrive folder.");
     }
 
@@ -683,7 +764,12 @@ public partial class MainWindow : Window
         await RunConnectAsync(
             sender,
             "Waiting for browser sign-in...",
-            () => _orchestrator.AddOneDriveAccountAsync(displayName, clientId, secret, OneDriveEncryptCheck.IsChecked == true),
+            () => _orchestrator.AddOneDriveAccountAsync(
+                displayName,
+                clientId,
+                secret,
+                OneDriveEncryptCheck.IsChecked == true,
+                OneDriveEncryptFoldersCheck.IsChecked == true),
             $"Connected '{displayName}'! Files are now visible in your SoraDrive folder.");
     }
 
@@ -715,7 +801,8 @@ public partial class MainWindow : Window
                     region,
                     accessKey,
                     secretKey,
-                    S3EncryptCheck.IsChecked == true);
+                    S3EncryptCheck.IsChecked == true,
+                    S3EncryptFoldersCheck.IsChecked == true);
                 S3SecretKeyBox.Clear();
             },
             $"Connected S3/R2 bucket '{displayName}'!");
@@ -761,7 +848,8 @@ public partial class MainWindow : Window
                     string.IsNullOrEmpty(pass) ? null : pass,
                     string.IsNullOrEmpty(keyPath) ? null : keyPath,
                     string.IsNullOrEmpty(basePath) ? "/" : basePath,
-                    SftpEncryptCheck.IsChecked == true);
+                    SftpEncryptCheck.IsChecked == true,
+                    SftpEncryptFoldersCheck.IsChecked == true);
                 SftpPassBox.Clear();
             },
             $"Connected '{displayName}' via SFTP!");
@@ -804,6 +892,35 @@ public partial class MainWindow : Window
             if (btn is not null)
             {
                 btn.Content = originalContent;
+                btn.IsEnabled = true;
+            }
+        }
+    }
+
+    private async void ReauthenticateAccount_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string accountId)
+            return;
+
+        object? orig = btn.Content;
+        btn.IsEnabled = false;
+        btn.Content = "Signing in...";
+        try
+        {
+            await _orchestrator.ReauthenticateAccountAsync(accountId);
+            RefreshUi();
+            System.Windows.MessageBox.Show("Account re-authenticated and synced!", "Sora Drive");
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Re-authentication failed: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            if (btn.IsLoaded)
+            {
+                btn.Content = orig;
                 btn.IsEnabled = true;
             }
         }
@@ -936,7 +1053,7 @@ public partial class MainWindow : Window
         Hide();
     }
 
-    private static string FormatProviderBadge(string providerId) => providerId switch
+    internal static string FormatProviderBadge(string providerId) => providerId switch
     {
         "google-drive" => "GDRIVE",
         "dropbox" => "DROPBOX",

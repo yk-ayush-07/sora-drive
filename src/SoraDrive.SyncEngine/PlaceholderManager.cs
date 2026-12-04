@@ -74,7 +74,7 @@ public sealed class PlaceholderManager
                     ProviderId = providerId,
                     AccountId = accountId,
                     FileId = item.Id,
-                    IsEncrypted = item.IsEncrypted,
+                    IsEncrypted = item.IsEncrypted || _crypto.IsEncryptedName(item.Name),
                     PlaintextSize = displaySize,
                     FileSaltBase64 = item.EncryptionSaltBase64
                 };
@@ -320,7 +320,7 @@ public sealed class PlaceholderManager
 
     public string ResolveDisplayName(CloudItem item, byte[]? masterKey)
     {
-        if (item.IsEncrypted && masterKey is not null && _crypto.IsEncryptedName(item.Name))
+        if (masterKey is not null && _crypto.IsEncryptedName(item.Name))
         {
             try { return _crypto.DecryptName(item.Name, masterKey); }
             catch { return item.Name; }

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using SoraDrive.Core.Interfaces;
 using SoraDrive.Crypto;
 
 namespace SoraDrive.Crypto.Tests;
@@ -186,5 +187,90 @@ public class SeekableCryptoTests
         Assert.Equal(crypto.HeaderSize, headerRead);
         Assert.Equal(0, await emptyEnc.ReadAsync(headerOnly));
         Assert.Equal(0, crypto.ParseHeader(headerOnly.AsSpan(0, crypto.HeaderSize)).PlaintextLength);
+    }
+
+    [Fact]
+    public async Task DeterministicEncryptingReadStream_ReusesSaltIdenticallyAndSupportsSeek()
+    {
+        var crypto = new SeekableAesGcmCrypto(chunkPlaintextSize: 16 * 1024);
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        byte[] original = RandomNumberGenerator.GetBytes(40 * 1024 + 511); // 3 chunks
+
+        byte[] run1;
+        EncryptedContainerHeader hdr1;
+        using (var ms1 = new MemoryStream(original))
+        using (var s1 = crypto.CreateDeterministicEncryptingReadStream(ms1, masterKey, original.Length, null, out hdr1))
+        {
+            using var cap = new MemoryStream();
+            await s1.CopyToAsync(cap);
+            run1 = cap.ToArray();
+        }
+
+        byte[] run2;
+        using (var ms2 = new MemoryStream(original))
+        using (var s2 = crypto.CreateDeterministicEncryptingReadStream(ms2, masterKey, original.Length, hdr1.FileSalt, out _))
+        {
+            using var cap = new MemoryStream();
+            await s2.CopyToAsync(cap);
+            run2 = cap.ToArray();
+        }
+
+        Assert.Equal(run1, run2);
+
+        // Aligned chunk seek + unaligned mid-chunk seek
+        long alignedOffset = crypto.HeaderSize + (12 + 16 * 1024 + 16);
+        long unalignedOffset = alignedOffset + 1234;
+
+        using (var msSeek = new MemoryStream(original))
+        using (var sSeek = crypto.CreateDeterministicEncryptingReadStream(msSeek, masterKey, original.Length, hdr1.FileSalt, out _))
+        {
+            Assert.True(sSeek.CanSeek);
+            sSeek.Seek(alignedOffset, SeekOrigin.Begin);
+            using var tailCap = new MemoryStream();
+            await sSeek.CopyToAsync(tailCap);
+            Assert.Equal(run1.AsSpan((int)alignedOffset).ToArray(), tailCap.ToArray());
+
+            sSeek.Seek(unalignedOffset, SeekOrigin.Begin);
+            using var unalignedCap = new MemoryStream();
+            await sSeek.CopyToAsync(unalignedCap);
+            Assert.Equal(run1.AsSpan((int)unalignedOffset).ToArray(), unalignedCap.ToArray());
+        }
+
+        var parsed = crypto.ParseHeader(run1.AsSpan(0, crypto.HeaderSize));
+        var plan = crypto.MapPlaintextRangeToEncryptedRange(0, original.Length, parsed.PlaintextLength);
+        byte[] decrypted = crypto.DecryptMappedRange(run1.AsSpan((int)plan.EncryptedOffset, plan.EncryptedLength), parsed, plan, 0, original.Length, masterKey);
+        Assert.Equal(original, decrypted);
+    }
+
+    [Fact]
+    public async Task KeyManager_ConcurrentSaveAndUnlock_IsAtomicAndCorruptionFree()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"sora-km-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string keystorePath = Path.Combine(tempDir, "keystore.json");
+            var km = new KeyManager(keystorePath);
+            byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+            km.SaveMasterKey(masterKey, "initial-pass", rememberWithDpapi: false);
+
+            var tasks = Enumerable.Range(0, 6).Select(i => Task.Run(() =>
+            {
+                var reader = new KeyManager(keystorePath);
+                byte[] unlocked = reader.UnlockWithPassphrase("initial-pass");
+                Assert.Equal(masterKey, unlocked);
+                if (i % 2 == 0)
+                    reader.SaveMasterKey(masterKey, "initial-pass", rememberWithDpapi: false);
+            })).ToArray();
+
+            await Task.WhenAll(tasks);
+
+            Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+            Assert.Equal(masterKey, km.UnlockWithPassphrase("initial-pass"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
     }
 }

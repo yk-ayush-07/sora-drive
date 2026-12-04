@@ -51,3 +51,22 @@ public interface ICloudProvider
     Task<CloudStorageQuota?> GetStorageQuotaAsync(CancellationToken ct = default)
         => Task.FromResult<CloudStorageQuota?>(null);
 }
+
+public sealed record ResumableUploadState(
+    string SessionUri,
+    long CommittedBytes);
+
+public interface IResumableCloudProvider : ICloudProvider
+{
+    Task<CloudItem> UploadResumableAsync(
+        string parentFolderId,
+        string fileName,
+        Stream content,
+        long totalLength,
+        string? existingRemoteFileId,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
+        IReadOnlyDictionary<string, string>? appProperties = null,
+        IProgress<long>? progress = null,
+        CancellationToken ct = default);
+}

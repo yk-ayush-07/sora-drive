@@ -104,6 +104,35 @@ public partial class App : System.Windows.Application
 
             await Task.Run(() => _orchestrator.InitializeAsync());
 
+            if (!string.IsNullOrWhiteSpace(_orchestrator.CurrentConfig.VirtualDriveLetter))
+            {
+                try
+                {
+                    ExplorerIntegrationManager.ApplyVirtualDriveLetter(
+                        null,
+                        _orchestrator.CurrentConfig.VirtualDriveLetter,
+                        _orchestrator.CurrentConfig.SyncRootPath);
+                }
+                catch (Exception ex)
+                {
+                    LogApp($"Virtual drive mount warning: {ex.Message}");
+                }
+            }
+
+            if (ExplorerIntegrationManager.IsExplorerIntegrated() &&
+                !ExplorerIntegrationManager.IsThisPcIntegrated() &&
+                Environment.ProcessPath is { } exePath)
+            {
+                try
+                {
+                    ExplorerIntegrationManager.RegisterExplorerIntegration(_orchestrator.CurrentConfig.SyncRootPath, exePath);
+                }
+                catch (Exception ex)
+                {
+                    LogApp($"This PC integration refresh warning: {ex.Message}");
+                }
+            }
+
             try
             {
                 await Task.Run(() => _orchestrator.StartAllMountsAsync());
@@ -417,6 +446,16 @@ public partial class App : System.Windows.Application
         }
 
         _hotkeySource?.RemoveHook(WndProc);
+        if (_orchestrator is not null && !string.IsNullOrWhiteSpace(_orchestrator.CurrentConfig.VirtualDriveLetter))
+        {
+            try
+            {
+                ExplorerIntegrationManager.RemoveVirtualDriveLetter(
+                    _orchestrator.CurrentConfig.VirtualDriveLetter,
+                    _orchestrator.CurrentConfig.SyncRootPath);
+            }
+            catch { }
+        }
         if (_trayIcon is not null)
         {
             _trayIcon.Visible = false;

@@ -233,6 +233,136 @@ public class GoogleDriveProviderTests
         Assert.Null(unlimited.TotalBytes);
     }
 
+    [Fact]
+    public async Task UploadResumableAsync_WithExistingSessionUri_ResumesRemainingChunksOnly()
+    {
+        const int totalLength = 9 * 1024 * 1024; // 9 MiB (chunk 0 = 8 MiB, tail = 1 MiB)
+        byte[] payload = Enumerable.Range(0, totalLength).Select(i => (byte)(i % 251)).ToArray();
+        string existingUri = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc123";
+
+        var seenContentRanges = new List<string>();
+        byte[]? tailUploadedBytes = null;
+
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            if (req.Headers.TryGetValues("Content-Range", out var rangeHdrs) ||
+                (req.Content?.Headers.TryGetValues("Content-Range", out rangeHdrs) ?? false))
+            {
+                seenContentRanges.Add(string.Join(",", rangeHdrs));
+            }
+
+            if (seenContentRanges.Count == 1)
+            {
+                // Status probe: PUT with Content-Length: 0 and Content-Range: bytes */totalLength -> 308 Range: bytes=0-8388607
+                var probeResp = new HttpResponseMessage((HttpStatusCode)308);
+                probeResp.Headers.TryAddWithoutValidation("Range", $"bytes=0-{8 * 1024 * 1024 - 1}");
+                return probeResp;
+            }
+
+            tailUploadedBytes = req.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+            string itemJson = JsonSerializer.Serialize(new
+            {
+                id = "gd-resumed-1",
+                name = "movie.bin",
+                size = totalLength.ToString(),
+                parents = new[] { "root" }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(itemJson, Encoding.UTF8, "application/json")
+            };
+        });
+
+        var tokenStore = new InMemoryTokenStore(new OAuthTokenSet
+        {
+            AccessToken = "test-token",
+            RefreshToken = "refresh-token",
+            ExpiresInSeconds = 3600,
+            ObtainedAtUtc = DateTimeOffset.UtcNow
+        });
+
+        var provider = new GoogleDriveProvider("acc1", "My Drive", "client-id", httpClient: new HttpClient(handler), tokenStore: tokenStore);
+        var stateUpdates = new List<SoraDrive.Core.Interfaces.ResumableUploadState>();
+
+        using var ms = new MemoryStream(payload);
+        var uploaded = await provider.UploadResumableAsync(
+            "root",
+            "movie.bin",
+            ms,
+            totalLength,
+            existingRemoteFileId: null,
+            existingSessionUri: existingUri,
+            onSessionUpdated: s => stateUpdates.Add(s));
+
+        Assert.Equal("gd-resumed-1", uploaded.Id);
+        Assert.Equal(2, seenContentRanges.Count);
+        Assert.Equal($"bytes */{totalLength}", seenContentRanges[0]);
+        Assert.Equal($"bytes {8 * 1024 * 1024}-{totalLength - 1}/{totalLength}", seenContentRanges[1]);
+        Assert.Equal(payload.AsSpan(8 * 1024 * 1024).ToArray(), tailUploadedBytes);
+        Assert.Contains(stateUpdates, s => s.CommittedBytes == totalLength && s.SessionUri == existingUri);
+    }
+
+    [Fact]
+    public async Task UploadResumableAsync_WhenSavedSessionGone_CreatesFreshSessionAndUploadsAll()
+    {
+        byte[] payload = Encoding.UTF8.GetBytes("fresh-session-fallback");
+        var methods = new List<string>();
+        var uris = new List<string>();
+
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            methods.Add(req.Method.Method);
+            uris.Add(req.RequestUri!.ToString());
+
+            if (uris.Count == 1)
+                return new HttpResponseMessage(HttpStatusCode.Gone);
+
+            if (req.Method == HttpMethod.Post)
+            {
+                var initResp = new HttpResponseMessage(HttpStatusCode.OK);
+                initResp.Headers.Location = new Uri("https://www.googleapis.com/upload/drive/v3/files?upload_id=fresh999");
+                return initResp;
+            }
+
+            string itemJson = JsonSerializer.Serialize(new
+            {
+                id = "gd-fresh-1",
+                name = "doc.txt",
+                size = payload.Length.ToString(),
+                parents = new[] { "root" }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(itemJson, Encoding.UTF8, "application/json")
+            };
+        });
+
+        var tokenStore = new InMemoryTokenStore(new OAuthTokenSet
+        {
+            AccessToken = "test-token",
+            RefreshToken = "refresh-token",
+            ExpiresInSeconds = 3600,
+            ObtainedAtUtc = DateTimeOffset.UtcNow
+        });
+
+        var provider = new GoogleDriveProvider("acc1", "My Drive", "client-id", httpClient: new HttpClient(handler), tokenStore: tokenStore);
+        string? latestUri = null;
+        using var ms = new MemoryStream(payload);
+
+        var item = await provider.UploadResumableAsync(
+            "root",
+            "doc.txt",
+            ms,
+            payload.Length,
+            null,
+            "https://www.googleapis.com/upload/drive/v3/files?upload_id=expired",
+            s => latestUri = s.SessionUri);
+
+        Assert.Equal("gd-fresh-1", item.Id);
+        Assert.Equal("https://www.googleapis.com/upload/drive/v3/files?upload_id=fresh999", latestUri);
+        Assert.Equal(["PUT", "POST", "PUT"], methods);
+    }
+
     private sealed class InMemoryTokenStore(OAuthTokenSet seed) : ITokenStore
     {
         private OAuthTokenSet? _tokens = seed;

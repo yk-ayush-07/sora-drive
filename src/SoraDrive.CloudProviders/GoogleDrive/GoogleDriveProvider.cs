@@ -12,7 +12,7 @@ namespace SoraDrive.CloudProviders.GoogleDrive;
 /// Google Drive API v3 provider supporting OAuth 2.0 PKCE, HTTP Range byte-streaming,
 /// chunked resumable uploads, and encrypted metadata passthrough.
 /// </summary>
-public sealed class GoogleDriveProvider : ICloudProvider
+public sealed class GoogleDriveProvider : IResumableCloudProvider
 {
     private const string DriveApiBase = "https://www.googleapis.com/drive/v3";
     private const string DriveUploadBase = "https://www.googleapis.com/upload/drive/v3";
@@ -164,16 +164,7 @@ public sealed class GoogleDriveProvider : ICloudProvider
         IReadOnlyDictionary<string, string>? appProperties = null,
         IProgress<long>? progress = null,
         CancellationToken ct = default)
-    {
-        var metadata = new
-        {
-            name = fileName,
-            parents = new[] { parentFolderId },
-            appProperties
-        };
-        string initUrl = $"{DriveUploadBase}/files?uploadType=resumable&fields=id,name,mimeType,size,createdTime,modifiedTime,webViewLink,appProperties";
-        return UploadResumableCoreAsync(HttpMethod.Post, initUrl, metadata, parentFolderId, content, totalLength, progress, ct);
-    }
+        => UploadResumableAsync(parentFolderId, fileName, content, totalLength, null, null, null, appProperties, progress, ct);
 
     public Task<CloudItem> UpdateFileAsync(
         string fileId,
@@ -183,14 +174,41 @@ public sealed class GoogleDriveProvider : ICloudProvider
         IReadOnlyDictionary<string, string>? appProperties = null,
         IProgress<long>? progress = null,
         CancellationToken ct = default)
+        => UploadResumableAsync("root", fileName, content, totalLength, fileId, null, null, appProperties, progress, ct);
+
+    public Task<CloudItem> UploadResumableAsync(
+        string parentFolderId,
+        string fileName,
+        Stream content,
+        long totalLength,
+        string? existingRemoteFileId,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
+        IReadOnlyDictionary<string, string>? appProperties = null,
+        IProgress<long>? progress = null,
+        CancellationToken ct = default)
     {
-        var metadata = new
-        {
-            name = fileName,
-            appProperties
-        };
-        string initUrl = $"{DriveUploadBase}/files/{Uri.EscapeDataString(fileId)}?uploadType=resumable&fields=id,name,mimeType,size,createdTime,modifiedTime,webViewLink,appProperties,parents";
-        return UploadResumableCoreAsync(HttpMethod.Patch, initUrl, metadata, "root", content, totalLength, progress, ct);
+        bool isUpdate = !string.IsNullOrEmpty(existingRemoteFileId);
+        object metadata = isUpdate
+            ? new { name = fileName, appProperties }
+            : new { name = fileName, parents = new[] { parentFolderId }, appProperties };
+
+        HttpMethod initMethod = isUpdate ? HttpMethod.Patch : HttpMethod.Post;
+        string initUrl = isUpdate
+            ? $"{DriveUploadBase}/files/{Uri.EscapeDataString(existingRemoteFileId!)}?uploadType=resumable&fields=id,name,mimeType,size,createdTime,modifiedTime,webViewLink,appProperties,parents"
+            : $"{DriveUploadBase}/files?uploadType=resumable&fields=id,name,mimeType,size,createdTime,modifiedTime,webViewLink,appProperties";
+
+        return UploadResumableCoreAsync(
+            initMethod,
+            initUrl,
+            metadata,
+            parentFolderId,
+            content,
+            totalLength,
+            existingSessionUri,
+            onSessionUpdated,
+            progress,
+            ct);
     }
 
     private async Task<CloudItem> UploadResumableCoreAsync(
@@ -200,23 +218,56 @@ public sealed class GoogleDriveProvider : ICloudProvider
         string fallbackParentId,
         Stream content,
         long totalLength,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
         IProgress<long>? progress,
         CancellationToken ct)
     {
-        // Step 1: Initiate resumable upload session
-        using var initResp = await SendAuthorizedAsync(() =>
-        {
-            var req = new HttpRequestMessage(initMethod, initUrl)
-            {
-                Content = new StringContent(JsonSerializer.Serialize(metadata), Encoding.UTF8, "application/json")
-            };
-            req.Headers.Add("X-Upload-Content-Length", totalLength.ToString());
-            return req;
-        }, ct);
-        initResp.EnsureSuccessStatusCode();
+        Uri? sessionUri = null;
+        long uploaded = 0;
 
-        Uri sessionUri = initResp.Headers.Location
+        if (!string.IsNullOrEmpty(existingSessionUri) && Uri.TryCreate(existingSessionUri, UriKind.Absolute, out var savedUri))
+        {
+            var status = await QueryResumableSessionAsync(savedUri, totalLength, ct);
+            if (status.CompletedDto is not null)
+            {
+                onSessionUpdated?.Invoke(new ResumableUploadState(savedUri.ToString(), totalLength));
+                progress?.Report(totalLength);
+                return MapToCloudItem(status.CompletedDto, status.CompletedDto.Parents?.FirstOrDefault() ?? fallbackParentId);
+            }
+
+            if (!status.SessionExpired)
+            {
+                sessionUri = savedUri;
+                uploaded = Math.Clamp(status.CommittedOffset, 0, totalLength);
+            }
+        }
+
+        if (sessionUri is null)
+        {
+            // Step 1: Initiate resumable upload session
+            using var initResp = await SendAuthorizedAsync(() =>
+            {
+                var req = new HttpRequestMessage(initMethod, initUrl)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(metadata), Encoding.UTF8, "application/json")
+                };
+                req.Headers.Add("X-Upload-Content-Length", totalLength.ToString());
+                return req;
+            }, ct);
+            initResp.EnsureSuccessStatusCode();
+
+            sessionUri = initResp.Headers.Location
                          ?? throw new InvalidOperationException("Google Drive did not return resumable session URI.");
+            uploaded = 0;
+            onSessionUpdated?.Invoke(new ResumableUploadState(sessionUri.ToString(), 0));
+        }
+        else if (uploaded > 0)
+        {
+            await AdvanceStreamAsync(content, uploaded, ct);
+            onSessionUpdated?.Invoke(new ResumableUploadState(sessionUri.ToString(), uploaded));
+            progress?.Report(uploaded);
+        }
 
         // Empty file fast path
         if (totalLength == 0)
@@ -233,12 +284,12 @@ public sealed class GoogleDriveProvider : ICloudProvider
             emptyResp.EnsureSuccessStatusCode();
             var dto = await JsonSerializer.DeserializeAsync<DriveFileDto>(
                 await emptyResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct)!;
+            onSessionUpdated?.Invoke(new ResumableUploadState(sessionUri.ToString(), 0));
             return MapToCloudItem(dto!, dto!.Parents?.FirstOrDefault() ?? fallbackParentId);
         }
 
         // Step 2: Upload in 8 MiB chunks with Content-Range
         byte[] buffer = new byte[UploadChunkBytes];
-        long uploaded = 0;
         DriveFileDto? uploadedDto = null;
 
         while (uploaded < totalLength)
@@ -272,12 +323,14 @@ public sealed class GoogleDriveProvider : ICloudProvider
             if ((int)putResp.StatusCode == 308) // Resume Incomplete -> continue next chunk
             {
                 uploaded += read;
+                onSessionUpdated?.Invoke(new ResumableUploadState(sessionUri.ToString(), uploaded));
                 progress?.Report(uploaded);
                 continue;
             }
 
             putResp.EnsureSuccessStatusCode();
             uploaded += read;
+            onSessionUpdated?.Invoke(new ResumableUploadState(sessionUri.ToString(), uploaded));
             progress?.Report(uploaded);
 
             await using var respStream = await putResp.Content.ReadAsStreamAsync(ct);
@@ -287,6 +340,75 @@ public sealed class GoogleDriveProvider : ICloudProvider
         return uploadedDto is not null
             ? MapToCloudItem(uploadedDto, uploadedDto.Parents?.FirstOrDefault() ?? fallbackParentId)
             : throw new InvalidOperationException("Upload completed without file metadata response.");
+    }
+
+    private async Task<(bool SessionExpired, long CommittedOffset, DriveFileDto? CompletedDto)> QueryResumableSessionAsync(
+        Uri sessionUri,
+        long totalLength,
+        CancellationToken ct)
+    {
+        using var statusReq = new HttpRequestMessage(HttpMethod.Put, sessionUri)
+        {
+            Content = new ByteArrayContent([])
+        };
+        statusReq.Content.Headers.ContentLength = 0;
+        statusReq.Content.Headers.ContentRange = new ContentRangeHeaderValue(totalLength);
+
+        using var statusResp = await _httpClient.SendAsync(statusReq, ct);
+        if ((int)statusResp.StatusCode == 308)
+        {
+            long committed = ParseCommittedOffsetFromRange(statusResp);
+            return (false, committed, null);
+        }
+
+        if (statusResp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+            return (true, 0, null);
+
+        if (statusResp.IsSuccessStatusCode)
+        {
+            var dto = await JsonSerializer.DeserializeAsync<DriveFileDto>(
+                await statusResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            return (false, totalLength, dto);
+        }
+
+        statusResp.EnsureSuccessStatusCode();
+        return (false, 0, null);
+    }
+
+    private static long ParseCommittedOffsetFromRange(HttpResponseMessage response)
+    {
+        IEnumerable<string>? values = null;
+        if (!response.Headers.TryGetValues("Range", out values))
+            response.Content.Headers.TryGetValues("Range", out values);
+
+        if (values is null) return 0;
+        foreach (string val in values)
+        {
+            int dash = val.IndexOf('-');
+            if (dash > 0 && long.TryParse(val[(dash + 1)..].Trim(), out long endByte))
+                return endByte + 1;
+        }
+        return 0;
+    }
+
+    private static async Task AdvanceStreamAsync(Stream stream, long offset, CancellationToken ct)
+    {
+        if (offset <= 0) return;
+        if (stream.CanSeek)
+        {
+            stream.Position = offset;
+            return;
+        }
+
+        byte[] discard = new byte[Math.Min(65536, (int)offset)];
+        long remaining = offset;
+        while (remaining > 0)
+        {
+            int read = await stream.ReadAsync(discard.AsMemory(0, (int)Math.Min(discard.Length, remaining)), ct);
+            if (read == 0)
+                throw new EndOfStreamException("Upload source stream ended before expected resume offset.");
+            remaining -= read;
+        }
     }
 
     public async Task<CloudItem> CreateFolderAsync(string parentFolderId, string folderName, CancellationToken ct = default)

@@ -63,6 +63,9 @@ public sealed class SoraSyncOrchestrator : IDisposable
     public string GetAccountSyncState(string accountId)
         => _isPaused ? "Paused" : _accountStates.GetValueOrDefault(accountId, "Connecting...");
 
+    public bool IsAccountNeedsReauth(string accountId)
+        => string.Equals(_accountStates.GetValueOrDefault(accountId), "Re-sign in needed", StringComparison.Ordinal);
+
     public CloudStorageQuota GetAccountQuota(string accountId)
         => _accountQuotas.TryGetValue(accountId, out var quota)
             ? quota
@@ -174,8 +177,16 @@ public sealed class SoraSyncOrchestrator : IDisposable
             {
                 await MountAccountAsync(account, _runCts.Token);
             }
+            catch (CloudReauthRequiredException ex)
+            {
+                _accountStates[account.AccountId] = "Re-sign in needed";
+                _lastError = $"{account.DisplayName}: {ex.Message}";
+                LogActivity($"{account.DisplayName}: Re-sign in needed");
+                StatusChanged?.Invoke();
+            }
             catch (Exception ex)
             {
+                _accountStates[account.AccountId] = "Attention needed";
                 _lastError = $"{account.DisplayName}: {ex.Message}";
                 StatusChanged?.Invoke();
             }
@@ -236,8 +247,16 @@ public sealed class SoraSyncOrchestrator : IDisposable
         syncProvider.ErrorOccurred += err =>
         {
             _lastError = err;
-            _accountStates[account.AccountId] = "Attention needed";
+            if (!IsAccountNeedsReauth(account.AccountId))
+                _accountStates[account.AccountId] = "Attention needed";
             LogActivity($"Error: {err}");
+            StatusChanged?.Invoke();
+        };
+        syncProvider.ReauthRequired += err =>
+        {
+            _lastError = $"{account.DisplayName}: {err}";
+            _accountStates[account.AccountId] = "Re-sign in needed";
+            LogActivity($"{account.DisplayName}: Re-sign in needed");
             StatusChanged?.Invoke();
         };
 
@@ -270,6 +289,48 @@ public sealed class SoraSyncOrchestrator : IDisposable
         });
     }
 
+    public async Task ReauthenticateAccountAsync(string accountId, CancellationToken ct = default)
+    {
+        var account = CurrentConfig.Accounts.FirstOrDefault(a => a.AccountId == accountId)
+                      ?? throw new InvalidOperationException($"Account '{accountId}' was not found.");
+
+        if (_watchers.TryRemove(accountId, out var oldWatcher))
+            oldWatcher.Dispose();
+
+        if (_mounts.TryRemove(accountId, out var oldMount))
+            oldMount.Dispose();
+
+        if (_providers.TryRemove(accountId, out var oldProvider))
+            (oldProvider as IDisposable)?.Dispose();
+
+        if (account.ProviderId is "google-drive" or "dropbox" or "onedrive")
+            await _tokenStore.DeleteAsync(accountId, ct);
+
+        _accountStates[accountId] = "Signing in...";
+        _lastError = null;
+        StatusChanged?.Invoke();
+
+        try
+        {
+            await MountAccountAsync(account, ct);
+        }
+        catch (CloudReauthRequiredException ex)
+        {
+            _accountStates[accountId] = "Re-sign in needed";
+            _lastError = $"{account.DisplayName}: {ex.Message}";
+            LogActivity($"{account.DisplayName}: Re-sign in needed");
+            StatusChanged?.Invoke();
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _accountStates[accountId] = "Attention needed";
+            _lastError = $"{account.DisplayName}: {ex.Message}";
+            StatusChanged?.Invoke();
+            throw;
+        }
+    }
+
     private async Task DeltaSyncLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -285,25 +346,43 @@ public sealed class SoraSyncOrchestrator : IDisposable
                     if (!_providers.TryGetValue(account.AccountId, out var provider)) continue;
                     if (!_mountPaths.TryGetValue(account.AccountId, out string? mountPath)) continue;
 
-                    _accountStates[account.AccountId] = "Syncing...";
-                    var batch = await provider.GetDeltaChangesAsync(account.DeltaCursor, ct);
-                    if (batch is null)
+                    try
                     {
+                        _accountStates[account.AccountId] = "Syncing...";
+                        var batch = await provider.GetDeltaChangesAsync(account.DeltaCursor, ct);
+                        if (batch is null)
+                        {
+                            _accountStates[account.AccountId] = "Synced";
+                            continue;
+                        }
+
+                        if (batch.Changes.Count > 0)
+                        {
+                            ApplyDeltaChanges(account, mountPath, provider, batch.Changes);
+                            ScheduleQuotaRefresh(account.AccountId, provider, ct);
+                        }
+
                         _accountStates[account.AccountId] = "Synced";
-                        continue;
+                        if (!string.Equals(account.DeltaCursor, batch.NewCursor, StringComparison.Ordinal))
+                        {
+                            account.DeltaCursor = batch.NewCursor;
+                            configDirty = true;
+                        }
                     }
-
-                    if (batch.Changes.Count > 0)
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
-                        ApplyDeltaChanges(account, mountPath, provider, batch.Changes);
-                        ScheduleQuotaRefresh(account.AccountId, provider, ct);
+                        throw;
                     }
-
-                    _accountStates[account.AccountId] = "Synced";
-                    if (!string.Equals(account.DeltaCursor, batch.NewCursor, StringComparison.Ordinal))
+                    catch (CloudReauthRequiredException ex)
                     {
-                        account.DeltaCursor = batch.NewCursor;
-                        configDirty = true;
+                        _accountStates[account.AccountId] = "Re-sign in needed";
+                        _lastError = $"{account.DisplayName}: {ex.Message}";
+                        LogActivity($"{account.DisplayName}: Re-sign in needed");
+                        StatusChanged?.Invoke();
+                    }
+                    catch
+                    {
+                        // Keep per-account delta polling resilient across transient network drops
                     }
                 }
 
@@ -321,7 +400,7 @@ public sealed class SoraSyncOrchestrator : IDisposable
             }
             catch
             {
-                // Keep delta polling resilient across transient network drops
+                // Keep outer delta loop alive across unexpected errors
             }
         }
     }
@@ -370,32 +449,16 @@ public sealed class SoraSyncOrchestrator : IDisposable
             }
 
             if (change.Item is null) continue;
-            _metadataIndex.InvalidateFolderListing(account.AccountId, string.IsNullOrEmpty(change.ParentId) ? "root" : change.ParentId);
-
-            if (_metadataIndex.TryGetEntry(account.AccountId, change.Item.Id, out var tracked) &&
-                tracked is not null &&
-                File.Exists(tracked.LocalPath))
-            {
-                try
-                {
-                    var localAttrs = File.GetAttributes(tracked.LocalPath);
-                    if ((localAttrs & FileAttributes.ReparsePoint) != 0 &&
-                        (localAttrs & FileAttributes.Offline) == 0 &&
-                        !_placeholderManager.IsPlaceholderInSync(tracked.LocalPath))
-                    {
-                        PreserveConflictCopy(tracked.LocalPath);
-                    }
-                }
-                catch { }
-            }
+            string effectiveParentId = string.IsNullOrEmpty(change.ParentId) ? "root" : change.ParentId;
+            _metadataIndex.InvalidateFolderListing(account.AccountId, effectiveParentId);
 
             string? targetDir = null;
             string parentRelPath = string.Empty;
-            if (string.IsNullOrEmpty(change.ParentId) || change.ParentId == "root")
+            if (effectiveParentId == "root")
             {
                 targetDir = mountPath;
             }
-            else if (_metadataIndex.TryGetEntry(account.AccountId, change.ParentId, out var parentEntry) &&
+            else if (_metadataIndex.TryGetEntry(account.AccountId, effectiveParentId, out var parentEntry) &&
                      parentEntry is { IsFolder: true } &&
                      Directory.Exists(parentEntry.LocalPath))
             {
@@ -403,17 +466,108 @@ public sealed class SoraSyncOrchestrator : IDisposable
                 parentRelPath = parentEntry.RelativePath;
             }
 
-            if (targetDir is not null)
+            string resolvedName = PlaceholderManager.SanitizeFileName(
+                _placeholderManager.ResolveDisplayName(change.Item, _unlockedMasterKey));
+            string? newLocalPath = targetDir is not null && !string.IsNullOrWhiteSpace(resolvedName)
+                ? Path.Combine(targetDir, resolvedName)
+                : null;
+
+            if (_metadataIndex.TryGetEntry(account.AccountId, change.Item.Id, out var tracked) &&
+                tracked is not null)
             {
-                PopulatePlaceholders(targetDir, provider, [change.Item]);
+                string oldParentId = string.IsNullOrEmpty(tracked.ParentId) ? "root" : tracked.ParentId;
+                if (!string.Equals(oldParentId, effectiveParentId, StringComparison.OrdinalIgnoreCase))
+                    _metadataIndex.InvalidateFolderListing(account.AccountId, oldParentId);
+
+                bool pathChanged = newLocalPath is null ||
+                                   !string.Equals(
+                                       Path.GetFullPath(tracked.LocalPath),
+                                       Path.GetFullPath(newLocalPath),
+                                       StringComparison.OrdinalIgnoreCase);
+
+                if (change.Item.IsFolder && Directory.Exists(tracked.LocalPath) && pathChanged)
+                {
+                    try
+                    {
+                        var dirAttrs = File.GetAttributes(tracked.LocalPath);
+                        if (_mounts.TryGetValue(account.AccountId, out var mount))
+                            mount.SuppressRemoteDelete(change.Item.Id);
+
+                        if (newLocalPath is not null && !Directory.Exists(newLocalPath))
+                        {
+                            Directory.Move(tracked.LocalPath, newLocalPath);
+                        }
+                        else if ((dirAttrs & FileAttributes.ReparsePoint) != 0 &&
+                                 (dirAttrs & FileAttributes.Offline) != 0)
+                        {
+                            Directory.Delete(tracked.LocalPath, recursive: true);
+                        }
+                    }
+                    catch
+                    {
+                        // Skip locked or open folders
+                    }
+                }
+                else if (!change.Item.IsFolder && File.Exists(tracked.LocalPath))
+                {
+                    try
+                    {
+                        var localAttrs = File.GetAttributes(tracked.LocalPath);
+                        bool isPlaceholder = (localAttrs & FileAttributes.ReparsePoint) != 0;
+                        bool isHydrated = (localAttrs & FileAttributes.Offline) == 0;
+                        bool isDirty = isPlaceholder && isHydrated && !_placeholderManager.IsPlaceholderInSync(tracked.LocalPath);
+
+                        if (isDirty)
+                            PreserveConflictCopy(tracked.LocalPath);
+
+                        if (pathChanged)
+                        {
+                            if (_mounts.TryGetValue(account.AccountId, out var mount))
+                                mount.SuppressRemoteDelete(change.Item.Id);
+
+                            if (newLocalPath is not null && !File.Exists(newLocalPath) && isHydrated && !isDirty)
+                            {
+                                File.Move(tracked.LocalPath, newLocalPath);
+                            }
+                            else if (isPlaceholder)
+                            {
+                                File.Delete(tracked.LocalPath);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Skip locked files
+                    }
+                }
             }
 
-        _metadataIndex.UpsertFolderEntries(
-            account.AccountId,
-            mountPath,
-            parentRelPath,
-            [change.Item],
-            i => _placeholderManager.ResolveDisplayName(i, _unlockedMasterKey));
+            if (targetDir is not null)
+            {
+                if (!string.IsNullOrEmpty(newLocalPath) &&
+                    !(change.Item.IsFolder ? Directory.Exists(newLocalPath) : File.Exists(newLocalPath)))
+                {
+                    try
+                    {
+                        PopulatePlaceholders(targetDir, provider, [change.Item]);
+                    }
+                    catch
+                    {
+                        // Non-fatal if sync root is temporarily disconnected or unpopulated
+                    }
+                }
+
+                _metadataIndex.UpsertFolderEntries(
+                    account.AccountId,
+                    mountPath,
+                    parentRelPath,
+                    [change.Item],
+                    i => _placeholderManager.ResolveDisplayName(i, _unlockedMasterKey));
+            }
+            else
+            {
+                _metadataIndex.RemoveItem(account.AccountId, change.Item.Id);
+            }
         }
     }
 
@@ -515,6 +669,12 @@ public sealed class SoraSyncOrchestrator : IDisposable
             _lastQuotaRefreshUtc[accountId] = DateTimeOffset.UtcNow;
             StatusChanged?.Invoke();
         }
+        catch (CloudReauthRequiredException ex)
+        {
+            _accountStates[accountId] = "Re-sign in needed";
+            _lastError = ex.Message;
+            StatusChanged?.Invoke();
+        }
         catch
         {
             // Keep prior cached quota or fallback estimate across transient offline states
@@ -608,7 +768,27 @@ public sealed class SoraSyncOrchestrator : IDisposable
         watcher.Renamed += (sender, e) =>
         {
             if (Directory.Exists(e.FullPath))
+            {
                 QueueLocalCreationSync(accountId, mountPath, e.FullPath);
+                return;
+            }
+
+            if (!File.Exists(e.FullPath))
+                return;
+
+            string ext = Path.GetExtension(e.FullPath);
+            if (Array.Exists(IgnoredTempExtensions, t => ext.Equals(t, StringComparison.OrdinalIgnoreCase)))
+                return;
+
+            try
+            {
+                if ((File.GetAttributes(e.FullPath) & FileAttributes.ReparsePoint) == 0)
+                    QueueLocalCreationSync(accountId, mountPath, e.FullPath);
+            }
+            catch
+            {
+                // Ignore transient file disappeared during atomic save
+            }
         };
 
         watcher.EnableRaisingEvents = true;
@@ -756,9 +936,10 @@ public sealed class SoraSyncOrchestrator : IDisposable
         });
     }
 
-    private static async Task<bool> WaitForFileReadyAsync(string filePath)
+    internal static async Task<bool> WaitForFileReadyAsync(string filePath)
     {
-        for (int i = 0; i < 10; i++)
+        long? stableLength = null;
+        for (int i = 0; i < 15; i++)
         {
             if (!File.Exists(filePath) && !Directory.Exists(filePath)) return false;
             try
@@ -768,16 +949,22 @@ public sealed class SoraSyncOrchestrator : IDisposable
                     return true;
 
                 await using var probe = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return true;
+                long currentLength = probe.Length;
+                if (stableLength.HasValue && stableLength.Value == currentLength)
+                    return true;
+
+                stableLength = currentLength;
             }
             catch (IOException)
             {
-                await Task.Delay(250);
+                stableLength = null;
             }
             catch
             {
                 return false;
             }
+
+            await Task.Delay(150);
         }
         return false;
     }
@@ -832,9 +1019,10 @@ public sealed class SoraSyncOrchestrator : IDisposable
                     continue;
                 }
 
+                string remoteFolderName = ResolveRemoteFolderName(accountId, segment);
                 var siblings = await provider.ListFolderAsync(currentParentId, ct);
-                CloudItem? match = siblings.FirstOrDefault(i => i.IsFolder && string.Equals(i.Name, segment, StringComparison.OrdinalIgnoreCase));
-                CloudItem remoteFolder = match ?? await provider.CreateFolderAsync(currentParentId, segment, ct);
+                CloudItem? match = FindMatchingRemoteFolder(siblings, segment, remoteFolderName);
+                CloudItem remoteFolder = match ?? await provider.CreateFolderAsync(currentParentId, remoteFolderName, ct);
 
                 if (Directory.Exists(currentLocal) && (File.GetAttributes(currentLocal) & FileAttributes.ReparsePoint) == 0)
                 {
@@ -1114,9 +1302,10 @@ public sealed class SoraSyncOrchestrator : IDisposable
             return (0, 0);
 
         string dirName = Path.GetFileName(localDir.TrimEnd('\\'));
+        string remoteDirName = ResolveRemoteFolderName(accountId, dirName);
         var existing = await provider.ListFolderAsync(parentFolderId, ct);
-        CloudItem remoteDir = existing.FirstOrDefault(i => i.IsFolder && string.Equals(i.Name, dirName, StringComparison.OrdinalIgnoreCase))
-                              ?? await provider.CreateFolderAsync(parentFolderId, dirName, ct);
+        CloudItem remoteDir = FindMatchingRemoteFolder(existing, dirName, remoteDirName)
+                              ?? await provider.CreateFolderAsync(parentFolderId, remoteDirName, ct);
 
         string relDir = string.IsNullOrEmpty(parentMountRelativeDir)
             ? dirName
@@ -1146,6 +1335,20 @@ public sealed class SoraSyncOrchestrator : IDisposable
         return (files, folders);
     }
 
+    private string ResolveRemoteFolderName(string accountId, string plainName)
+    {
+        var acc = CurrentConfig.Accounts.FirstOrDefault(a => a.AccountId == accountId);
+        if (acc?.EncryptFolderNames == true && _unlockedMasterKey is { } masterKey)
+            return _crypto.EncryptName(plainName, masterKey);
+        return plainName;
+    }
+
+    private CloudItem? FindMatchingRemoteFolder(IReadOnlyList<CloudItem> siblings, string plainName, string remoteName)
+        => siblings.FirstOrDefault(i =>
+            i.IsFolder &&
+            (string.Equals(_placeholderManager.ResolveDisplayName(i, _unlockedMasterKey), plainName, StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(i.Name, remoteName, StringComparison.OrdinalIgnoreCase)));
+
     private void LogActivity(string message)
     {
         string entry = $"[{DateTime.Now:HH:mm:ss}] {message}";
@@ -1163,6 +1366,7 @@ public sealed class SoraSyncOrchestrator : IDisposable
         string clientId,
         string? clientSecret,
         bool encryptByDefault,
+        bool encryptFolderNames = false,
         CancellationToken ct = default)
     {
         var account = new CloudAccountConfig
@@ -1173,7 +1377,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
             ClientId = clientId,
             ClientSecret = clientSecret,
             SyncRootSubfolder = GetUniqueSubfolderName(displayName),
-            EncryptUploadsByDefault = encryptByDefault
+            EncryptUploadsByDefault = encryptByDefault,
+            EncryptFolderNames = encryptFolderNames
         };
 
         await RegisterAndMountNewAccountAsync(account, ct);
@@ -1184,6 +1389,7 @@ public sealed class SoraSyncOrchestrator : IDisposable
         string appKey,
         string? appSecret,
         bool encryptByDefault,
+        bool encryptFolderNames = false,
         CancellationToken ct = default)
     {
         var account = new CloudAccountConfig
@@ -1194,7 +1400,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
             ClientId = appKey,
             ClientSecret = appSecret,
             SyncRootSubfolder = GetUniqueSubfolderName(displayName),
-            EncryptUploadsByDefault = encryptByDefault
+            EncryptUploadsByDefault = encryptByDefault,
+            EncryptFolderNames = encryptFolderNames
         };
 
         await RegisterAndMountNewAccountAsync(account, ct);
@@ -1205,6 +1412,7 @@ public sealed class SoraSyncOrchestrator : IDisposable
         string clientId,
         string? clientSecret,
         bool encryptByDefault,
+        bool encryptFolderNames = false,
         CancellationToken ct = default)
     {
         var account = new CloudAccountConfig
@@ -1215,7 +1423,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
             ClientId = clientId,
             ClientSecret = clientSecret,
             SyncRootSubfolder = GetUniqueSubfolderName(displayName),
-            EncryptUploadsByDefault = encryptByDefault
+            EncryptUploadsByDefault = encryptByDefault,
+            EncryptFolderNames = encryptFolderNames
         };
 
         await RegisterAndMountNewAccountAsync(account, ct);
@@ -1229,6 +1438,7 @@ public sealed class SoraSyncOrchestrator : IDisposable
         string accessKeyId,
         string secretAccessKey,
         bool encryptByDefault,
+        bool encryptFolderNames = false,
         CancellationToken ct = default)
     {
         string accountId = Guid.NewGuid().ToString("N")[..12];
@@ -1248,7 +1458,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
             S3Region = string.IsNullOrWhiteSpace(region) ? "auto" : region.Trim(),
             S3AccessKeyId = accessKeyId.Trim(),
             SyncRootSubfolder = GetUniqueSubfolderName(displayName),
-            EncryptUploadsByDefault = encryptByDefault
+            EncryptUploadsByDefault = encryptByDefault,
+            EncryptFolderNames = encryptFolderNames
         };
 
         await RegisterAndMountNewAccountAsync(account, ct);
@@ -1263,6 +1474,7 @@ public sealed class SoraSyncOrchestrator : IDisposable
         string? privateKeyPath,
         string? remoteBasePath,
         bool encryptByDefault,
+        bool encryptFolderNames = false,
         CancellationToken ct = default)
     {
         string accountId = Guid.NewGuid().ToString("N")[..12];
@@ -1286,7 +1498,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
             SftpPrivateKeyPath = string.IsNullOrWhiteSpace(privateKeyPath) ? null : privateKeyPath.Trim(),
             SftpRemoteBasePath = string.IsNullOrWhiteSpace(remoteBasePath) ? "/" : remoteBasePath.Trim(),
             SyncRootSubfolder = GetUniqueSubfolderName(displayName),
-            EncryptUploadsByDefault = encryptByDefault
+            EncryptUploadsByDefault = encryptByDefault,
+            EncryptFolderNames = encryptFolderNames
         };
 
         await RegisterAndMountNewAccountAsync(account, ct);
@@ -1404,6 +1617,14 @@ public sealed class SoraSyncOrchestrator : IDisposable
         string? cleaned = string.IsNullOrWhiteSpace(manifestUrl) ? null : manifestUrl.Trim();
         CurrentConfig = CurrentConfig with { UpdateManifestUrl = cleaned };
         await _configStore.SaveAsync(CurrentConfig, ct);
+    }
+
+    public async Task UpdateVirtualDriveLetterAsync(string? driveLetter, CancellationToken ct = default)
+    {
+        string? cleaned = string.IsNullOrWhiteSpace(driveLetter) ? null : driveLetter.Trim();
+        CurrentConfig = CurrentConfig with { VirtualDriveLetter = cleaned };
+        await _configStore.SaveAsync(CurrentConfig, ct);
+        StatusChanged?.Invoke();
     }
 
     public UploadTaskItem? EnqueueUpload(

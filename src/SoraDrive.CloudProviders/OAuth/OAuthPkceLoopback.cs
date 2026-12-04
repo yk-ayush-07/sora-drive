@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -5,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using SoraDrive.CloudProviders.GoogleDrive;
+using SoraDrive.Core.Models;
 
 namespace SoraDrive.CloudProviders.OAuth;
 
@@ -14,6 +16,8 @@ namespace SoraDrive.CloudProviders.OAuth;
 /// </summary>
 internal static class OAuthPkceLoopback
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> RefreshLocks = new(StringComparer.Ordinal);
+
     public static async Task<OAuthTokenSet> ExecuteInteractivePkceAsync(
         HttpClient httpClient,
         ITokenStore tokenStore,
@@ -121,35 +125,69 @@ internal static class OAuthPkceLoopback
         CancellationToken ct)
     {
         var existing = await tokenStore.LoadAsync(accountId, ct)
-                       ?? throw new InvalidOperationException($"Account '{accountId}' is not authenticated.");
+                       ?? throw new CloudReauthRequiredException(accountId, $"Account '{accountId}' is not authenticated.");
 
         if (!existing.IsExpired)
             return existing.AccessToken;
 
-        if (string.IsNullOrEmpty(existing.RefreshToken))
-            throw new InvalidOperationException("Access token expired and no refresh token is available. Re-authenticate.");
-
-        var form = new Dictionary<string, string>
+        var gate = RefreshLocks.GetOrAdd(accountId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
         {
-            ["client_id"] = clientId,
-            ["grant_type"] = "refresh_token",
-            ["refresh_token"] = existing.RefreshToken
-        };
-        if (!string.IsNullOrWhiteSpace(clientSecret))
-            form["client_secret"] = clientSecret;
+            existing = await tokenStore.LoadAsync(accountId, ct)
+                       ?? throw new CloudReauthRequiredException(accountId, $"Account '{accountId}' is not authenticated.");
 
-        using var response = await httpClient.PostAsync(tokenEndpoint, new FormUrlEncodedContent(form), ct);
-        string body = await response.Content.ReadAsStringAsync(ct);
-        if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"Token refresh failed ({response.StatusCode}): {body}");
+            if (!existing.IsExpired)
+                return existing.AccessToken;
 
-        var refreshed = JsonSerializer.Deserialize<OAuthTokenSet>(body)
-                        ?? throw new InvalidDataException("Empty OAuth refresh response.");
-        refreshed.RefreshToken ??= existing.RefreshToken;
-        refreshed.ObtainedAtUtc = DateTimeOffset.UtcNow;
+            if (string.IsNullOrEmpty(existing.RefreshToken))
+                throw new CloudReauthRequiredException(accountId, "Access token expired and no refresh token is available. Re-sign in required.");
 
-        await tokenStore.SaveAsync(accountId, refreshed, ct);
-        return refreshed.AccessToken;
+            var form = new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["grant_type"] = "refresh_token",
+                ["refresh_token"] = existing.RefreshToken
+            };
+            if (!string.IsNullOrWhiteSpace(clientSecret))
+                form["client_secret"] = clientSecret;
+
+            using var response = await httpClient.PostAsync(tokenEndpoint, new FormUrlEncodedContent(form), ct);
+            string body = await response.Content.ReadAsStringAsync(ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                if (IsTerminalRefreshError(response.StatusCode, body))
+                    throw new CloudReauthRequiredException(accountId, $"Session expired or revoked ({response.StatusCode}). Re-sign in required.");
+
+                throw new HttpRequestException($"Token refresh failed ({response.StatusCode}): {body}");
+            }
+
+            var refreshed = JsonSerializer.Deserialize<OAuthTokenSet>(body)
+                            ?? throw new InvalidDataException("Empty OAuth refresh response.");
+            refreshed.RefreshToken ??= existing.RefreshToken;
+            refreshed.ObtainedAtUtc = DateTimeOffset.UtcNow;
+
+            await tokenStore.SaveAsync(accountId, refreshed, ct);
+            return refreshed.AccessToken;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static bool IsTerminalRefreshError(HttpStatusCode statusCode, string responseBody)
+    {
+        if (statusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized)
+        {
+            return responseBody.Contains("invalid_grant", StringComparison.OrdinalIgnoreCase) ||
+                   responseBody.Contains("invalid_client", StringComparison.OrdinalIgnoreCase) ||
+                   responseBody.Contains("unauthorized_client", StringComparison.OrdinalIgnoreCase) ||
+                   responseBody.Contains("expired", StringComparison.OrdinalIgnoreCase) ||
+                   responseBody.Contains("revoked", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
     }
 
     private static int GetAvailableLoopbackPort()

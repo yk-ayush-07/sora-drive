@@ -98,6 +98,7 @@
                                  CaretBrush="#FFFFFF"
                                  FontSize="15"
                                  VerticalContentAlignment="Center"
+                                 PreviewKeyDown="SearchBox_PreviewKeyDown"
                                  TextChanged="SearchBox_TextChanged"/>
                     </Grid>
 
@@ -189,24 +190,50 @@
                     </ListBox.ItemContainerStyle>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <StackPanel Orientation="Horizontal">
-                                <Border Width="30" Height="30" CornerRadius="8"
-                                        Background="#14FFFFFF" Margin="0,0,11,0">
-                                    <Path Data="M 7,3 L 14,3 L 19,8 L 19,21 L 7,21 Z M 14,3 L 14,8 L 19,8"
-                                          Width="14" Height="14" Stretch="Uniform"
-                                          Stroke="{StaticResource PureWhiteBrush}" StrokeThickness="1.6"/>
-                                </Border>
-                                <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding Converter={StaticResource PathToFileNameConverter}}"
-                                               FontSize="13" FontWeight="Medium"
-                                               Foreground="{StaticResource PureWhiteBrush}"
-                                               TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock Text="{Binding Converter={StaticResource PathToDirectoryConverter}}"
-                                               FontSize="11"
-                                               Foreground="{StaticResource MutedSilverBrush}"
-                                               TextTrimming="CharacterEllipsis"/>
+                            <DockPanel LastChildFill="True">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                                    <Border Background="#14FFFFFF"
+                                            BorderBrush="#22FFFFFF"
+                                            BorderThickness="1"
+                                            CornerRadius="8"
+                                            Padding="7,2"
+                                            Margin="0,0,6,0"
+                                            Visibility="{Binding MetaVisibility}">
+                                        <TextBlock Text="{Binding MetaBadge}"
+                                                   FontSize="10.5"
+                                                   Foreground="{StaticResource MutedSilverBrush}"/>
+                                    </Border>
+                                    <Border Background="#18FFFFFF"
+                                            BorderBrush="{StaticResource LiquidGlassBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="8"
+                                            Padding="7,2"
+                                            Visibility="{Binding ProviderVisibility}">
+                                        <TextBlock Text="{Binding ProviderBadge}"
+                                                   FontSize="9.5" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource PureWhiteBrush}"/>
+                                    </Border>
                                 </StackPanel>
-                            </StackPanel>
+
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border Width="30" Height="30" CornerRadius="8"
+                                            Background="#14FFFFFF" Margin="0,0,11,0">
+                                        <Path Data="M 7,3 L 14,3 L 19,8 L 19,21 L 7,21 Z M 14,3 L 14,8 L 19,8"
+                                              Width="14" Height="14" Stretch="Uniform"
+                                              Stroke="{StaticResource PureWhiteBrush}" StrokeThickness="1.6"/>
+                                    </Border>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding FileName}"
+                                                   FontSize="13" FontWeight="Medium"
+                                                   Foreground="{StaticResource PureWhiteBrush}"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Text="{Binding DirectoryPath}"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource MutedSilverBrush}"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </DockPanel>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>

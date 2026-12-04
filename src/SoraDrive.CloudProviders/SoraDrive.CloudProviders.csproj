@@ -9,4 +9,7 @@
   <ItemGroup>
     <ProjectReference Include="..\SoraDrive.Core\SoraDrive.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SoraDrive.CloudProviders.Tests" />
+  </ItemGroup>
 </Project>

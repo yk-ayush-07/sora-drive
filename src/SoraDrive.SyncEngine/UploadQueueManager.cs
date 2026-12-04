@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Channels;
 using SoraDrive.Core.Interfaces;
@@ -59,7 +60,7 @@ public sealed class UploadQueueManager
                 if (item.State is UploadState.Completed or UploadState.Cancelled) continue;
 
                 item.State = UploadState.Queued;
-                item.UploadedBytes = 0;
+                item.UploadedBytes = Math.Max(0, item.ResumableCommittedBytes);
                 item.ErrorMessage = null;
                 _tasks[item.TaskId] = item;
                 _channel.Writer.TryWrite(item);
@@ -128,6 +129,9 @@ public sealed class UploadQueueManager
         item.UploadedBytes = 0;
         item.ErrorMessage = null;
         item.ResumableSessionUri = null;
+        item.ResumableFileSaltBase64 = null;
+        item.ResumableCommittedBytes = 0;
+        item.SourceFingerprintSha256 = null;
         _channel.Writer.TryWrite(item);
         TaskUpdated?.Invoke(item);
         _ = PersistPendingAsync();
@@ -196,9 +200,19 @@ public sealed class UploadQueueManager
                 CloudItem uploaded = await UploadWithRetryAsync(item, provider, getMasterKey(), linkedCts.Token);
 
                 item.UploadedBytes = item.TotalBytes;
+                item.ResumableSessionUri = null;
+                item.ResumableFileSaltBase64 = null;
+                item.ResumableCommittedBytes = item.TotalBytes;
                 item.State = UploadState.Completed;
                 TaskUpdated?.Invoke(item);
                 UploadCompleted?.Invoke(item, uploaded);
+                await PersistPendingAsync(CancellationToken.None);
+            }
+            catch (OperationCanceledException) when (serviceCt.IsCancellationRequested && item.State != UploadState.Cancelled)
+            {
+                // Preserve queued state + resumable session URI across app shutdown/restart
+                item.State = UploadState.Queued;
+                TaskUpdated?.Invoke(item);
                 await PersistPendingAsync(CancellationToken.None);
             }
             catch (OperationCanceledException)
@@ -286,9 +300,44 @@ public sealed class UploadQueueManager
     {
         var progress = new Progress<long>(bytes =>
         {
-            item.UploadedBytes = bytes;
+            item.UploadedBytes = item.TotalBytes > 0 ? Math.Min(item.TotalBytes, bytes) : bytes;
             TaskUpdated?.Invoke(item);
         });
+
+        long currentLength = new FileInfo(item.LocalFilePath).Length;
+        string currentSha256 = await ComputeFileSha256HexAsync(item.LocalFilePath, ct);
+
+        bool fingerprintMatches = !string.IsNullOrEmpty(item.SourceFingerprintSha256) &&
+                                  string.Equals(item.SourceFingerprintSha256, currentSha256, StringComparison.OrdinalIgnoreCase) &&
+                                  item.TotalBytes == currentLength;
+
+        if (!fingerprintMatches)
+        {
+            item.ResumableSessionUri = null;
+            item.ResumableFileSaltBase64 = null;
+            item.ResumableCommittedBytes = 0;
+            item.UploadedBytes = 0;
+            item.TotalBytes = currentLength;
+            item.SourceFingerprintSha256 = currentSha256;
+            await PersistPendingAsync(ct);
+        }
+
+        void OnResumableSessionUpdated(ResumableUploadState state)
+        {
+            bool changed = !string.Equals(item.ResumableSessionUri, state.SessionUri, StringComparison.Ordinal) ||
+                           item.ResumableCommittedBytes != state.CommittedBytes;
+            item.ResumableSessionUri = state.SessionUri;
+            item.ResumableCommittedBytes = state.CommittedBytes;
+            item.UploadedBytes = item.TotalBytes > 0
+                ? Math.Min(item.TotalBytes, Math.Max(item.UploadedBytes, state.CommittedBytes))
+                : Math.Max(item.UploadedBytes, state.CommittedBytes);
+
+            if (changed)
+            {
+                TaskUpdated?.Invoke(item);
+                _ = PersistPendingAsync(CancellationToken.None);
+            }
+        }
 
         bool isUpdate = !string.IsNullOrEmpty(item.ExistingRemoteFileId);
         string targetFileName = isUpdate
@@ -298,6 +347,21 @@ public sealed class UploadQueueManager
         if (!item.Encrypt)
         {
             await using var plainFs = new FileStream(item.LocalFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (provider is IResumableCloudProvider resumablePlain)
+            {
+                return await resumablePlain.UploadResumableAsync(
+                    item.TargetParentFolderId,
+                    targetFileName,
+                    plainFs,
+                    plainFs.Length,
+                    item.ExistingRemoteFileId,
+                    item.ResumableSessionUri,
+                    OnResumableSessionUpdated,
+                    null,
+                    progress,
+                    ct);
+            }
+
             return isUpdate
                 ? await provider.UpdateFileAsync(item.ExistingRemoteFileId!, targetFileName, plainFs, plainFs.Length, null, progress, ct)
                 : await provider.UploadAsync(item.TargetParentFolderId, targetFileName, plainFs, plainFs.Length, null, progress, ct);
@@ -306,23 +370,56 @@ public sealed class UploadQueueManager
         if (masterKey is null)
             throw new InvalidOperationException("Cannot upload encrypted file while vault is locked.");
 
-        // Stream encrypted chunks directly on the fly without allocating a temporary staging file on disk
+        byte[]? existingSalt = !string.IsNullOrEmpty(item.ResumableFileSaltBase64)
+            ? Convert.FromBase64String(item.ResumableFileSaltBase64)
+            : null;
+
+        // Stream deterministic SHA-256-verified encrypted chunks directly without a temporary staging file
         await using var src = new FileStream(item.LocalFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         long plaintextLength = src.Length;
-        await using var encStream = _crypto.CreateEncryptingReadStream(src, masterKey, plaintextLength, out var header);
+        await using var encStream = _crypto.CreateDeterministicEncryptingReadStream(src, masterKey, plaintextLength, existingSalt, out var header);
         long encryptedLength = _crypto.ComputeEncryptedLength(plaintextLength);
+
+        string saltBase64 = Convert.ToBase64String(header.FileSalt);
+        if (!string.Equals(item.ResumableFileSaltBase64, saltBase64, StringComparison.Ordinal))
+        {
+            item.ResumableFileSaltBase64 = saltBase64;
+            await PersistPendingAsync(ct);
+        }
 
         string encFileName = _crypto.EncryptName(targetFileName, masterKey);
         var appProps = new Dictionary<string, string>
         {
             ["sora_enc"] = "1",
             ["sora_plain_size"] = header.PlaintextLength.ToString(),
-            ["sora_salt"] = Convert.ToBase64String(header.FileSalt)
+            ["sora_salt"] = saltBase64
         };
+
+        if (provider is IResumableCloudProvider resumableEnc)
+        {
+            return await resumableEnc.UploadResumableAsync(
+                item.TargetParentFolderId,
+                encFileName,
+                encStream,
+                encryptedLength,
+                item.ExistingRemoteFileId,
+                item.ResumableSessionUri,
+                OnResumableSessionUpdated,
+                appProps,
+                progress,
+                ct);
+        }
 
         return isUpdate
             ? await provider.UpdateFileAsync(item.ExistingRemoteFileId!, encFileName, encStream, encryptedLength, appProps, progress, ct)
             : await provider.UploadAsync(item.TargetParentFolderId, encFileName, encStream, encryptedLength, appProps, progress, ct);
+    }
+
+    private static async Task<string> ComputeFileSha256HexAsync(string filePath, CancellationToken ct)
+    {
+        await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        byte[] hash = await SHA256.HashDataAsync(fs, ct);
+        return Convert.ToHexString(hash);
     }
 
     private async Task<string> ResolveConflictSafeNameAsync(

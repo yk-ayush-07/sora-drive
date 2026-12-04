@@ -6,6 +6,17 @@ using SoraDrive.SyncEngine;
 
 namespace SoraDrive.UI;
 
+public sealed record PaletteResultItem(
+    string FilePath,
+    string FileName,
+    string DirectoryPath,
+    string MetaBadge,
+    string ProviderBadge)
+{
+    public Visibility MetaVisibility => string.IsNullOrEmpty(MetaBadge) ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility ProviderVisibility => string.IsNullOrEmpty(ProviderBadge) ? Visibility.Collapsed : Visibility.Visible;
+}
+
 public partial class PaletteWindow : Window
 {
     private readonly SoraSyncOrchestrator _orchestrator;
@@ -79,7 +90,26 @@ public partial class PaletteWindow : Window
     {
         ResultsList.Items.Clear();
 
-        IEnumerable<string> remoteHits = _orchestrator.SearchRemoteIndex(query, 30).Select(e => e.LocalPath);
+        var remoteEntries = _orchestrator.SearchRemoteIndex(query, 30);
+        var entryByPath = new Dictionary<string, IndexedCloudEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in remoteEntries)
+            entryByPath[entry.LocalPath] = entry;
+
+        var accountBadges = _orchestrator.CurrentConfig.Accounts.ToDictionary(
+            a => a.AccountId,
+            a => MainWindow.FormatProviderBadge(a.ProviderId),
+            StringComparer.OrdinalIgnoreCase);
+
+        var accountFolders = _orchestrator.CurrentConfig.Accounts
+            .Select(a => (
+                FolderPrefix: Path.Combine(
+                    _orchestrator.CurrentConfig.SyncRootPath,
+                    string.IsNullOrWhiteSpace(a.SyncRootSubfolder) ? a.DisplayName : a.SyncRootSubfolder)
+                    .TrimEnd('\\') + "\\",
+                Badge: MainWindow.FormatProviderBadge(a.ProviderId)))
+            .ToList();
+
+        IEnumerable<string> remoteHits = remoteEntries.Select(e => e.LocalPath);
         IEnumerable<string> matches = string.IsNullOrWhiteSpace(query)
             ? _orchestrator.GetStatus().RecentFiles.Concat(_indexedFiles).Concat(remoteHits).Distinct(StringComparer.OrdinalIgnoreCase).Take(20)
             : remoteHits.Concat(_indexedFiles.Where(f => Path.GetFileName(f).Contains(query, StringComparison.OrdinalIgnoreCase)))
@@ -87,16 +117,47 @@ public partial class PaletteWindow : Window
                         .Take(30);
 
         foreach (string path in matches)
-            ResultsList.Items.Add(path);
+        {
+            entryByPath.TryGetValue(path, out var meta);
+            long size = meta?.Size ?? TryGetFileSize(path);
+            bool isEnc = meta?.IsEncrypted ?? false;
+            string metaBadge = size > 0
+                ? (isEnc ? $"{MainWindow.FormatBytes(size)} · Encrypted" : MainWindow.FormatBytes(size))
+                : (isEnc ? "Encrypted" : string.Empty);
+
+            string providerBadge = meta is not null && accountBadges.TryGetValue(meta.AccountId, out var accBadge)
+                ? accBadge
+                : accountFolders.FirstOrDefault(af => path.StartsWith(af.FolderPrefix, StringComparison.OrdinalIgnoreCase)).Badge ?? string.Empty;
+
+            ResultsList.Items.Add(new PaletteResultItem(
+                FilePath: path,
+                FileName: Path.GetFileName(path),
+                DirectoryPath: Path.GetDirectoryName(path) ?? string.Empty,
+                MetaBadge: metaBadge,
+                ProviderBadge: providerBadge));
+        }
 
         if (ResultsList.Items.Count > 0 && ResultsList.SelectedIndex < 0)
             ResultsList.SelectedIndex = 0;
     }
 
+    private static long TryGetFileSize(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? fi.Length : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     private string? GetSelectedFilePath()
     {
-        string? candidate = ResultsList.SelectedItem as string
-                            ?? (ResultsList.Items.Count > 0 ? ResultsList.Items[0] as string : null);
+        string? candidate = (ResultsList.SelectedItem as PaletteResultItem)?.FilePath
+                            ?? (ResultsList.Items.Count > 0 ? (ResultsList.Items[0] as PaletteResultItem)?.FilePath : null);
         if (string.IsNullOrEmpty(candidate)) return null;
 
         // Touch ancestor directories top-down so Cloud Filter materializes deep indexed placeholders on demand
@@ -235,6 +296,30 @@ public partial class PaletteWindow : Window
         catch (Exception ex)
         {
             PaletteStatusText.Text = $"open failed: {ex.Message}";
+        }
+    }
+
+    private void SearchBox_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (ResultsList.Items.Count == 0) return;
+
+        if (e.Key == Key.Down)
+        {
+            int next = ResultsList.SelectedIndex < 0
+                ? 0
+                : Math.Min(ResultsList.Items.Count - 1, ResultsList.SelectedIndex + 1);
+            ResultsList.SelectedIndex = next;
+            ResultsList.ScrollIntoView(ResultsList.SelectedItem);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Up)
+        {
+            int prev = ResultsList.SelectedIndex <= 0
+                ? 0
+                : ResultsList.SelectedIndex - 1;
+            ResultsList.SelectedIndex = prev;
+            ResultsList.ScrollIntoView(ResultsList.SelectedItem);
+            e.Handled = true;
         }
     }
 
