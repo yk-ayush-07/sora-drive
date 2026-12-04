@@ -1,0 +1,24 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationIcon>Assets\soradrive.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\Fonts\*.ttf" />
+    <Content Include="Assets\backdrop.mp4">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SoraDrive.Core\SoraDrive.Core.csproj" />
+    <ProjectReference Include="..\SoraDrive.Cache\SoraDrive.Cache.csproj" />
+    <ProjectReference Include="..\SoraDrive.Crypto\SoraDrive.Crypto.csproj" />
+    <ProjectReference Include="..\SoraDrive.CloudProviders\SoraDrive.CloudProviders.csproj" />
+    <ProjectReference Include="..\SoraDrive.SyncEngine\SoraDrive.SyncEngine.csproj" />
+  </ItemGroup>
+</Project>

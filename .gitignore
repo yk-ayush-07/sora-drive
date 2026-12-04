@@ -1,0 +1,17 @@
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+TestResults/
+*.log
+secrets.json
+oauth-defaults.json
+appsettings.Development.json
+*.pfx
+*.p12
+*.snk
+node_modules/
+velorah-hero/
+CONTEXT.md

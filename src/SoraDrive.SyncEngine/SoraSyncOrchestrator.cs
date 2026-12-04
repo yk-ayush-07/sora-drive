@@ -1,0 +1,1509 @@
+using System.Collections.Concurrent;
+using SoraDrive.Cache;
+using SoraDrive.CloudProviders.Dropbox;
+using SoraDrive.CloudProviders.GoogleDrive;
+using SoraDrive.CloudProviders.OneDrive;
+using SoraDrive.CloudProviders.S3;
+using SoraDrive.CloudProviders.Sftp;
+using SoraDrive.Core.Configuration;
+using SoraDrive.Core.Interfaces;
+using SoraDrive.Core.Models;
+using SoraDrive.Crypto;
+
+namespace SoraDrive.SyncEngine;
+
+/// <summary>
+/// High-level orchestrator that wires ConfigStore, KeyManager, DiskLruCacheManager,
+/// multi-cloud providers (Google Drive, Dropbox, SFTP), CloudFilterSyncProvider mounts,
+/// MetadataIndexStore, background delta sync, Explorer drop watching, and UploadQueueManager.
+/// </summary>
+public sealed class SoraSyncOrchestrator : IDisposable
+{
+    private static readonly string[] IgnoredTempExtensions = [".tmp", ".crdownload", ".part", ".partial"];
+
+    private readonly ConfigStore _configStore;
+    private readonly KeyManager _keyManager;
+    private readonly SeekableAesGcmCrypto _crypto;
+    private readonly SyncRootRegistrar _registrar;
+    private readonly PlaceholderManager _placeholderManager;
+    private readonly ITokenStore _tokenStore;
+    private readonly MetadataIndexStore _metadataIndex;
+    private readonly string _uploadsPath;
+
+    private DiskLruCacheManager? _cache;
+    private VirtualReadPipeline? _readPipeline;
+    private UploadQueueManager? _uploadQueue;
+
+    private readonly ConcurrentDictionary<string, ICloudProvider> _providers = new();
+    private readonly ConcurrentDictionary<string, CloudFilterSyncProvider> _mounts = new();
+    private readonly ConcurrentDictionary<string, FileSystemWatcher> _watchers = new();
+    private readonly ConcurrentDictionary<string, string> _mountPaths = new();
+    private readonly ConcurrentDictionary<string, string> _accountStates = new();
+    private readonly ConcurrentDictionary<string, CloudStorageQuota> _accountQuotas = new();
+    private readonly ConcurrentDictionary<string, byte> _quotaRefreshInFlight = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastQuotaRefreshUtc = new();
+    private readonly ConcurrentDictionary<string, byte> _pendingDrops = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _resolvedFolderIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _folderCreateLock = new(1, 1);
+    private readonly ConcurrentQueue<string> _recentFiles = new();
+    private readonly ConcurrentQueue<string> _activityLog = new();
+
+    private byte[]? _unlockedMasterKey;
+    private CancellationTokenSource? _runCts;
+    private Task? _uploadTask;
+    private Task? _deltaSyncTask;
+    private long _spaceSavedBytes;
+    private int _totalFiles;
+    private string? _lastError;
+    private bool _isPaused;
+
+    public SoraDriveConfig CurrentConfig { get; private set; } = new();
+    public bool IsVaultUnlocked => _unlockedMasterKey is not null;
+    public bool HasMasterKey => _keyManager.HasMasterKey;
+    public string GetAccountSyncState(string accountId)
+        => _isPaused ? "Paused" : _accountStates.GetValueOrDefault(accountId, "Connecting...");
+
+    public CloudStorageQuota GetAccountQuota(string accountId)
+        => _accountQuotas.TryGetValue(accountId, out var quota)
+            ? quota
+            : new CloudStorageQuota(_metadataIndex.GetAccountTrackedBytes(accountId), null, IsEstimate: true);
+
+    public event Action? StatusChanged;
+    public event Action<string>? ActivityLogged;
+
+    public SoraSyncOrchestrator(
+        ConfigStore? configStore = null,
+        KeyManager? keyManager = null,
+        ITokenStore? tokenStore = null)
+    {
+        _configStore = configStore ?? new ConfigStore();
+        _keyManager = keyManager ?? new KeyManager();
+        _tokenStore = tokenStore ?? new FileTokenStore();
+        _crypto = new SeekableAesGcmCrypto();
+        _registrar = new SyncRootRegistrar();
+        _placeholderManager = new PlaceholderManager(_crypto);
+
+        string dataDir = Path.GetDirectoryName(_configStore.ConfigFilePath)
+                         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoraDrive");
+        _metadataIndex = new MetadataIndexStore(Path.Combine(dataDir, "index.json"));
+        _uploadsPath = Path.Combine(dataDir, "uploads.json");
+    }
+
+    public void PreloadConfigSnapshot()
+    {
+        try
+        {
+            CurrentConfig = _configStore.Load();
+            _isPaused = CurrentConfig.IsSyncPaused;
+        }
+        catch
+        {
+            // InitializeAsync will load or default cleanly
+        }
+    }
+
+    public async Task InitializeAsync(CancellationToken ct = default)
+    {
+        CurrentConfig = await _configStore.LoadAsync(ct);
+        _isPaused = CurrentConfig.IsSyncPaused;
+
+        _cache = new DiskLruCacheManager(maxCacheBytes: CurrentConfig.MaxCacheBytes);
+        _readPipeline = new VirtualReadPipeline(_cache, _crypto, CurrentConfig.ReadAheadBytes);
+        var uploadQueue = new UploadQueueManager(_crypto, _uploadsPath);
+        _uploadQueue = uploadQueue;
+        uploadQueue.TaskUpdated += task =>
+        {
+            if (task.State == UploadState.Failed && !string.IsNullOrWhiteSpace(task.ErrorMessage))
+            {
+                _lastError = $"Upload failed ({task.FileName}): {task.ErrorMessage}";
+                LogActivity(_lastError);
+            }
+            StatusChanged?.Invoke();
+        };
+        uploadQueue.UploadCompleted += OnUploadCompleted;
+
+        await _uploadQueue.LoadPendingAsync(ct);
+        await _metadataIndex.LoadAsync(ct);
+
+        _unlockedMasterKey ??= _keyManager.TryUnlockWithDpapi();
+        RecalculateLocalStats();
+        StatusChanged?.Invoke();
+    }
+
+    public string InitializeNewVault(string passphrase, bool rememberWithDpapi = true)
+    {
+        _unlockedMasterKey = _keyManager.InitializeNewMasterKey(passphrase, rememberWithDpapi);
+        StatusChanged?.Invoke();
+        return Bip39Mnemonic.Encode24Words(_unlockedMasterKey);
+    }
+
+    public void UnlockVault(string passphrase)
+    {
+        _unlockedMasterKey = _keyManager.UnlockWithPassphrase(passphrase);
+        StatusChanged?.Invoke();
+    }
+
+    public void ChangeVaultPassphrase(string currentPassphrase, string newPassphrase, bool rememberWithDpapi = true)
+    {
+        _unlockedMasterKey = _keyManager.ChangePassphrase(currentPassphrase, newPassphrase, rememberWithDpapi);
+        StatusChanged?.Invoke();
+    }
+
+    public void RecoverVaultFromBip39(string mnemonic24Words, string newPassphrase, bool rememberWithDpapi = true)
+    {
+        byte[] key = Bip39Mnemonic.Decode24Words(mnemonic24Words);
+        _keyManager.SaveMasterKey(key, newPassphrase, rememberWithDpapi);
+        _unlockedMasterKey = key;
+        StatusChanged?.Invoke();
+    }
+
+    public async Task StartAllMountsAsync(CancellationToken ct = default)
+    {
+        if (_cache is null || _readPipeline is null || _uploadQueue is null)
+            await InitializeAsync(ct);
+
+        _runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _uploadTask = Task.Run(() => _uploadQueue!.RunAsync(
+            accountId => _providers.GetValueOrDefault(accountId),
+            () => _unlockedMasterKey,
+            _runCts.Token), _runCts.Token);
+
+        foreach (var account in CurrentConfig.Accounts.ToList())
+        {
+            try
+            {
+                await MountAccountAsync(account, _runCts.Token);
+            }
+            catch (Exception ex)
+            {
+                _lastError = $"{account.DisplayName}: {ex.Message}";
+                StatusChanged?.Invoke();
+            }
+        }
+
+        _deltaSyncTask = Task.Run(() => DeltaSyncLoopAsync(_runCts.Token), _runCts.Token);
+    }
+
+    public async Task MountAccountAsync(CloudAccountConfig account, CancellationToken ct = default)
+    {
+        ICloudProvider provider = CreateProviderForAccount(account);
+        await provider.AuthenticateAsync(ct);
+        _providers[account.AccountId] = provider;
+
+        string folderName = string.IsNullOrWhiteSpace(account.SyncRootSubfolder)
+            ? account.DisplayName
+            : account.SyncRootSubfolder;
+        string mountPath = Path.Combine(CurrentConfig.SyncRootPath, folderName);
+        _mountPaths[account.AccountId] = mountPath;
+
+        await _registrar.RegisterAsync(mountPath, account.AccountId, account.DisplayName);
+
+        var rootItems = await provider.ListFolderAsync("root", ct);
+        PopulatePlaceholders(mountPath, provider, rootItems);
+        _metadataIndex.CacheFolderListing(account.AccountId, "root", rootItems);
+        _metadataIndex.UpsertFolderEntries(
+            account.AccountId,
+            mountPath,
+            string.Empty,
+            rootItems,
+            i => _placeholderManager.ResolveDisplayName(i, _unlockedMasterKey));
+
+        var syncProvider = new CloudFilterSyncProvider(
+            mountPath,
+            provider,
+            _readPipeline!,
+            _placeholderManager,
+            () => _unlockedMasterKey,
+            () => _isPaused,
+            folderId => _metadataIndex.TryGetCachedFolderListing(account.AccountId, folderId));
+
+        syncProvider.FileAccessed += path =>
+        {
+            _recentFiles.Enqueue(path);
+            while (_recentFiles.Count > 10) _recentFiles.TryDequeue(out _);
+            StatusChanged?.Invoke();
+        };
+        syncProvider.HydrationTrace += (proc, path, offset, length) =>
+        {
+            LogActivity($"Streamed {Path.GetFileName(path)} ({length:N0} B @ {offset:N0}) via {proc}");
+        };
+        syncProvider.PlaceholdersPopulated += (count, _) =>
+        {
+            if (count > 0) LogActivity($"Populated {count} placeholder(s)");
+            RecalculateLocalStats();
+            StatusChanged?.Invoke();
+        };
+        syncProvider.ErrorOccurred += err =>
+        {
+            _lastError = err;
+            _accountStates[account.AccountId] = "Attention needed";
+            LogActivity($"Error: {err}");
+            StatusChanged?.Invoke();
+        };
+
+        syncProvider.Connect();
+        _mounts[account.AccountId] = syncProvider;
+        _accountStates[account.AccountId] = "Synced";
+
+        StartExplorerDropWatcher(account.AccountId, mountPath);
+        _ = Task.Run(() => QueueUnplacedLocalFiles(account.AccountId, mountPath), _runCts?.Token ?? CancellationToken.None);
+        _ = RefreshAccountQuotaAsync(account.AccountId, provider, _runCts?.Token ?? CancellationToken.None);
+        LogActivity($"Mounted {account.DisplayName} ({rootItems.Count} root items)");
+        RecalculateLocalStats();
+        StatusChanged?.Invoke();
+
+        // Crawl remote subfolders in the background for instant Ctrl+Alt+F global search
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _metadataIndex.CrawlAccountAsync(
+                    provider,
+                    mountPath,
+                    i => _placeholderManager.ResolveDisplayName(i, _unlockedMasterKey),
+                    ct: _runCts?.Token ?? CancellationToken.None);
+            }
+            catch
+            {
+                // Background index crawl is best-effort
+            }
+        });
+    }
+
+    private async Task DeltaSyncLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(45), ct);
+                if (_isPaused) continue;
+
+                bool configDirty = false;
+                foreach (var account in CurrentConfig.Accounts.ToList())
+                {
+                    if (!_providers.TryGetValue(account.AccountId, out var provider)) continue;
+                    if (!_mountPaths.TryGetValue(account.AccountId, out string? mountPath)) continue;
+
+                    _accountStates[account.AccountId] = "Syncing...";
+                    var batch = await provider.GetDeltaChangesAsync(account.DeltaCursor, ct);
+                    if (batch is null)
+                    {
+                        _accountStates[account.AccountId] = "Synced";
+                        continue;
+                    }
+
+                    if (batch.Changes.Count > 0)
+                    {
+                        ApplyDeltaChanges(account, mountPath, provider, batch.Changes);
+                        ScheduleQuotaRefresh(account.AccountId, provider, ct);
+                    }
+
+                    _accountStates[account.AccountId] = "Synced";
+                    if (!string.Equals(account.DeltaCursor, batch.NewCursor, StringComparison.Ordinal))
+                    {
+                        account.DeltaCursor = batch.NewCursor;
+                        configDirty = true;
+                    }
+                }
+
+                if (configDirty)
+                {
+                    await _configStore.SaveAsync(CurrentConfig, ct);
+                    await _metadataIndex.SaveAsync(ct);
+                    RecalculateLocalStats();
+                    StatusChanged?.Invoke();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                // Keep delta polling resilient across transient network drops
+            }
+        }
+    }
+
+    public void ApplyDeltaChanges(
+        CloudAccountConfig account,
+        string mountPath,
+        ICloudProvider provider,
+        IReadOnlyList<CloudDeltaChange> changes)
+    {
+        foreach (var change in changes)
+        {
+            if (change.Removed)
+            {
+                if (_metadataIndex.TryGetEntry(account.AccountId, change.ItemId, out var existing) &&
+                    existing is not null &&
+                    File.Exists(existing.LocalPath))
+                {
+                    try
+                    {
+                        var attrs = File.GetAttributes(existing.LocalPath);
+                        if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        {
+                            // Preserve locally modified files instead of deleting user edits
+                            if ((attrs & FileAttributes.Offline) == 0 && !_placeholderManager.IsPlaceholderInSync(existing.LocalPath))
+                            {
+                                PreserveConflictCopy(existing.LocalPath);
+                            }
+
+                            if (_mounts.TryGetValue(account.AccountId, out var mount))
+                                mount.SuppressRemoteDelete(change.ItemId);
+                            File.Delete(existing.LocalPath);
+                        }
+                    }
+                    catch
+                    {
+                        // Skip if currently open or provider not yet connected
+                    }
+                }
+                _metadataIndex.RemoveItem(account.AccountId, change.ItemId);
+                _readPipeline?.InvalidateFile(account.AccountId, change.ItemId);
+                _ = _cache?.InvalidateFileAsync(account.AccountId, change.ItemId);
+                if (!string.IsNullOrEmpty(change.ParentId))
+                    _metadataIndex.InvalidateFolderListing(account.AccountId, change.ParentId);
+                continue;
+            }
+
+            if (change.Item is null) continue;
+            _metadataIndex.InvalidateFolderListing(account.AccountId, string.IsNullOrEmpty(change.ParentId) ? "root" : change.ParentId);
+
+            if (_metadataIndex.TryGetEntry(account.AccountId, change.Item.Id, out var tracked) &&
+                tracked is not null &&
+                File.Exists(tracked.LocalPath))
+            {
+                try
+                {
+                    var localAttrs = File.GetAttributes(tracked.LocalPath);
+                    if ((localAttrs & FileAttributes.ReparsePoint) != 0 &&
+                        (localAttrs & FileAttributes.Offline) == 0 &&
+                        !_placeholderManager.IsPlaceholderInSync(tracked.LocalPath))
+                    {
+                        PreserveConflictCopy(tracked.LocalPath);
+                    }
+                }
+                catch { }
+            }
+
+            string? targetDir = null;
+            string parentRelPath = string.Empty;
+            if (string.IsNullOrEmpty(change.ParentId) || change.ParentId == "root")
+            {
+                targetDir = mountPath;
+            }
+            else if (_metadataIndex.TryGetEntry(account.AccountId, change.ParentId, out var parentEntry) &&
+                     parentEntry is { IsFolder: true } &&
+                     Directory.Exists(parentEntry.LocalPath))
+            {
+                targetDir = parentEntry.LocalPath;
+                parentRelPath = parentEntry.RelativePath;
+            }
+
+            if (targetDir is not null)
+            {
+                PopulatePlaceholders(targetDir, provider, [change.Item]);
+            }
+
+        _metadataIndex.UpsertFolderEntries(
+            account.AccountId,
+            mountPath,
+            parentRelPath,
+            [change.Item],
+            i => _placeholderManager.ResolveDisplayName(i, _unlockedMasterKey));
+        }
+    }
+
+    private void PreserveConflictCopy(string localPath)
+    {
+        string dir = Path.GetDirectoryName(localPath) ?? string.Empty;
+        string stem = Path.GetFileNameWithoutExtension(localPath);
+        string ext = Path.GetExtension(localPath);
+        string stamp = DateTime.Now.ToString("yyyy-MM-dd HHmm");
+        string conflictPath = Path.Combine(dir, $"{stem} (conflicted copy on {Environment.MachineName} {stamp}){ext}");
+        int n = 2;
+        while (File.Exists(conflictPath))
+            conflictPath = Path.Combine(dir, $"{stem} (conflicted copy on {Environment.MachineName} {stamp} #{n++}){ext}");
+
+        File.Copy(localPath, conflictPath, overwrite: false);
+        LogActivity($"Saved conflict copy: {Path.GetFileName(conflictPath)}");
+    }
+
+    private ICloudProvider CreateProviderForAccount(CloudAccountConfig account)
+    {
+        return account.ProviderId switch
+        {
+            "google-drive" => !string.IsNullOrWhiteSpace(account.ClientId)
+                ? new GoogleDriveProvider(account.AccountId, account.DisplayName, account.ClientId, account.ClientSecret, tokenStore: _tokenStore)
+                : throw new InvalidOperationException("Google OAuth ClientId is not configured."),
+            "dropbox" => !string.IsNullOrWhiteSpace(account.ClientId)
+                ? new DropboxProvider(account.AccountId, account.DisplayName, account.ClientId, account.ClientSecret, tokenStore: _tokenStore)
+                : throw new InvalidOperationException("Dropbox App Key (ClientId) is not configured."),
+            "onedrive" => !string.IsNullOrWhiteSpace(account.ClientId)
+                ? new OneDriveProvider(account.AccountId, account.DisplayName, account.ClientId, account.ClientSecret, tokenStore: _tokenStore)
+                : throw new InvalidOperationException("OneDrive ClientId is not configured."),
+            "s3" => !string.IsNullOrWhiteSpace(account.S3Endpoint) && !string.IsNullOrWhiteSpace(account.S3Bucket) && !string.IsNullOrWhiteSpace(account.S3AccessKeyId)
+                ? new S3CompatibleProvider(
+                    account.AccountId,
+                    account.DisplayName,
+                    account.S3Endpoint,
+                    account.S3Bucket,
+                    account.S3Region ?? "auto",
+                    account.S3AccessKeyId,
+                    tokenStore: _tokenStore)
+                : throw new InvalidOperationException("S3 Endpoint, Bucket, and Access Key ID must be configured."),
+            "sftp" => !string.IsNullOrWhiteSpace(account.SftpHost) && !string.IsNullOrWhiteSpace(account.SftpUsername)
+                ? new SftpProvider(
+                    account.AccountId,
+                    account.DisplayName,
+                    account.SftpHost,
+                    account.SftpPort,
+                    account.SftpUsername,
+                    account.SftpPrivateKeyPath,
+                    account.SftpRemoteBasePath,
+                    _tokenStore)
+                : throw new InvalidOperationException("SFTP host and username must be configured."),
+            _ => throw new NotSupportedException($"Provider '{account.ProviderId}' is not supported.")
+        };
+    }
+
+    public async Task RefreshAccountAsync(string accountId, CancellationToken ct = default)
+    {
+        if (!_providers.TryGetValue(accountId, out var provider)) return;
+        if (!_mountPaths.TryGetValue(accountId, out string? mountPath)) return;
+
+        var rootItems = await provider.ListFolderAsync("root", ct);
+        _metadataIndex.CacheFolderListing(accountId, "root", rootItems);
+        ReconcileRemovedRootPlaceholders(mountPath, provider, rootItems);
+        PopulatePlaceholders(mountPath, provider, rootItems);
+        await _metadataIndex.CrawlAccountAsync(
+            provider,
+            mountPath,
+            i => _placeholderManager.ResolveDisplayName(i, _unlockedMasterKey),
+            ct: ct);
+        await RefreshAccountQuotaAsync(accountId, provider, ct);
+        RecalculateLocalStats();
+        StatusChanged?.Invoke();
+    }
+
+    public async Task RefreshAccountQuotaAsync(
+        string accountId,
+        ICloudProvider? providerOverride = null,
+        CancellationToken ct = default)
+    {
+        var provider = providerOverride ?? _providers.GetValueOrDefault(accountId);
+        if (provider is null) return;
+        if (!_quotaRefreshInFlight.TryAdd(accountId, 0)) return;
+
+        try
+        {
+            var quota = await provider.GetStorageQuotaAsync(ct);
+            if (quota is not null)
+            {
+                _accountQuotas[accountId] = quota;
+            }
+            else if (!_accountQuotas.ContainsKey(accountId))
+            {
+                _accountQuotas[accountId] = new CloudStorageQuota(
+                    _metadataIndex.GetAccountTrackedBytes(accountId),
+                    null,
+                    IsEstimate: true);
+            }
+            _lastQuotaRefreshUtc[accountId] = DateTimeOffset.UtcNow;
+            StatusChanged?.Invoke();
+        }
+        catch
+        {
+            // Keep prior cached quota or fallback estimate across transient offline states
+        }
+        finally
+        {
+            _quotaRefreshInFlight.TryRemove(accountId, out _);
+        }
+    }
+
+    private void ScheduleQuotaRefresh(string accountId, ICloudProvider? provider = null, CancellationToken ct = default)
+    {
+        if (_lastQuotaRefreshUtc.TryGetValue(accountId, out var last) &&
+            DateTimeOffset.UtcNow - last < TimeSpan.FromSeconds(5))
+        {
+            return;
+        }
+        _ = RefreshAccountQuotaAsync(accountId, provider, ct);
+    }
+
+    private void ReconcileRemovedRootPlaceholders(string mountPath, ICloudProvider provider, IReadOnlyList<CloudItem> remoteItems)
+    {
+        if (!Directory.Exists(mountPath)) return;
+
+        var remoteNames = new HashSet<string>(
+            remoteItems.Select(i => PlaceholderManager.SanitizeFileName(_placeholderManager.ResolveDisplayName(i, _unlockedMasterKey))),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (string filePath in Directory.EnumerateFiles(mountPath))
+        {
+            try
+            {
+                var attrs = File.GetAttributes(filePath);
+                if ((attrs & FileAttributes.ReparsePoint) == 0) continue;
+                string name = Path.GetFileName(filePath);
+                if (!remoteNames.Contains(name))
+                {
+                    if (_mounts.TryGetValue(provider.AccountId, out var mount))
+                    {
+                        var id = _placeholderManager.TryReadFileIdentity(filePath);
+                        if (id is not null) mount.SuppressRemoteDelete(id.FileId);
+                    }
+                    File.Delete(filePath);
+                }
+            }
+            catch
+            {
+                // Skip files currently open by Explorer or apps
+            }
+        }
+    }
+
+    public async Task RemoveAccountAsync(string accountId, CancellationToken ct = default)
+    {
+        if (_watchers.TryRemove(accountId, out var watcher))
+            watcher.Dispose();
+
+        if (_mounts.TryRemove(accountId, out var mount))
+            mount.Dispose();
+
+        if (_mountPaths.TryRemove(accountId, out string? mountPath))
+            _registrar.Unregister(mountPath, accountId);
+
+        if (_providers.TryRemove(accountId, out var provider))
+        {
+            await provider.RevokeAsync(ct);
+            (provider as IDisposable)?.Dispose();
+        }
+
+        _metadataIndex.RemoveAccount(accountId);
+        _accountQuotas.TryRemove(accountId, out _);
+        _lastQuotaRefreshUtc.TryRemove(accountId, out _);
+        await _metadataIndex.SaveAsync(ct);
+
+        CurrentConfig.Accounts.RemoveAll(a => a.AccountId == accountId);
+        await _configStore.SaveAsync(CurrentConfig, ct);
+        RecalculateLocalStats();
+        StatusChanged?.Invoke();
+    }
+
+    private void StartExplorerDropWatcher(string accountId, string mountPath)
+    {
+        var watcher = new FileSystemWatcher(mountPath)
+        {
+            IncludeSubdirectories = true,
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.CreationTime | NotifyFilters.LastWrite | NotifyFilters.Size
+        };
+
+        watcher.Created += (sender, e) => QueueLocalCreationSync(accountId, mountPath, e.FullPath);
+        watcher.Changed += (sender, e) => QueueLocalEditSync(accountId, mountPath, e.FullPath);
+        watcher.Renamed += (sender, e) =>
+        {
+            if (Directory.Exists(e.FullPath))
+                QueueLocalCreationSync(accountId, mountPath, e.FullPath);
+        };
+
+        watcher.EnableRaisingEvents = true;
+        _watchers[accountId] = watcher;
+    }
+
+    private void QueueUnplacedLocalFiles(string accountId, string mountPath)
+    {
+        if (!Directory.Exists(mountPath)) return;
+
+        var dirs = new Stack<string>();
+        dirs.Push(mountPath);
+
+        while (dirs.Count > 0)
+        {
+            string current = dirs.Pop();
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(current))
+                {
+                    string ext = Path.GetExtension(file);
+                    if (Array.Exists(IgnoredTempExtensions, t => ext.Equals(t, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+
+                    var attrs = File.GetAttributes(file);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        continue;
+
+                    QueueLocalCreationSync(accountId, mountPath, file);
+                }
+
+                foreach (string sub in Directory.EnumerateDirectories(current))
+                {
+                    var subAttrs = File.GetAttributes(sub);
+                    // Respect Cloud Filter invariant: never expand unpopulated offline placeholder directories at startup.
+                    if ((subAttrs & FileAttributes.Offline) == 0)
+                        dirs.Push(sub);
+                }
+            }
+            catch
+            {
+                // Best-effort offline reconciliation scan
+            }
+        }
+    }
+
+    private void QueueLocalEditSync(string accountId, string mountPath, string fullPath)
+    {
+        string ext = Path.GetExtension(fullPath);
+        if (Array.Exists(IgnoredTempExtensions, t => ext.Equals(t, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        if (!_pendingDrops.TryAdd(fullPath, 0))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(400);
+                if (!File.Exists(fullPath) || !await WaitForFileReadyAsync(fullPath))
+                    return;
+
+                var attrs = File.GetAttributes(fullPath);
+                if ((attrs & FileAttributes.Directory) != 0)
+                    return;
+
+                string? existingFileId = null;
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    if ((attrs & FileAttributes.Offline) != 0 || _placeholderManager.IsPlaceholderInSync(fullPath))
+                        return;
+
+                    existingFileId = _placeholderManager.TryReadFileIdentity(fullPath)?.FileId;
+                }
+
+                string? dir = Path.GetDirectoryName(fullPath);
+                string parentFolderId = string.IsNullOrEmpty(dir)
+                    ? "root"
+                    : await EnsureRemoteFolderChainAsync(accountId, mountPath, dir, CancellationToken.None);
+
+                EnqueueUpload(fullPath, accountId, parentFolderId, existingRemoteFileId: existingFileId);
+            }
+            catch
+            {
+                // Ignore transient editor locks
+            }
+            finally
+            {
+                _pendingDrops.TryRemove(fullPath, out byte _);
+            }
+        });
+    }
+
+    private void QueueLocalCreationSync(string accountId, string mountPath, string fullPath)
+    {
+        string ext = Path.GetExtension(fullPath);
+        if (Array.Exists(IgnoredTempExtensions, t => ext.Equals(t, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        if (!_pendingDrops.TryAdd(fullPath, 0))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (!await WaitForFileReadyAsync(fullPath))
+                    return;
+
+                var attrs = File.GetAttributes(fullPath);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    return;
+
+                if ((attrs & FileAttributes.Directory) != 0)
+                {
+                    await Task.Delay(500);
+                    if (!Directory.Exists(fullPath))
+                        return;
+
+                    attrs = File.GetAttributes(fullPath);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        return;
+
+                    await EnsureRemoteFolderChainAsync(accountId, mountPath, fullPath, CancellationToken.None);
+                    RecalculateLocalStats();
+                    StatusChanged?.Invoke();
+                    return;
+                }
+
+                string? dir = Path.GetDirectoryName(fullPath);
+                string parentFolderId = string.IsNullOrEmpty(dir)
+                    ? "root"
+                    : await EnsureRemoteFolderChainAsync(accountId, mountPath, dir, CancellationToken.None);
+                EnqueueUpload(fullPath, accountId, parentFolderId);
+            }
+            catch
+            {
+                // Ignore transient file access locks
+            }
+            finally
+            {
+                _pendingDrops.TryRemove(fullPath, out byte _);
+            }
+        });
+    }
+
+    private static async Task<bool> WaitForFileReadyAsync(string filePath)
+    {
+        for (int i = 0; i < 10; i++)
+        {
+            if (!File.Exists(filePath) && !Directory.Exists(filePath)) return false;
+            try
+            {
+                var attrs = File.GetAttributes(filePath);
+                if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0)
+                    return true;
+
+                await using var probe = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return true;
+            }
+            catch (IOException)
+            {
+                await Task.Delay(250);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    public async Task<string> EnsureRemoteFolderChainAsync(
+        string accountId,
+        string mountPath,
+        string localDir,
+        CancellationToken ct = default)
+    {
+        string normMount = Path.GetFullPath(mountPath).TrimEnd('\\');
+        string normDir = Path.GetFullPath(localDir).TrimEnd('\\');
+        if (string.Equals(normDir, normMount, StringComparison.OrdinalIgnoreCase) ||
+            !normDir.StartsWith(normMount, StringComparison.OrdinalIgnoreCase))
+        {
+            return "root";
+        }
+
+        FileIdentity? existingId = _placeholderManager.TryReadFileIdentity(normDir);
+        if (existingId is not null)
+            return existingId.FileId;
+
+        string rel = Path.GetRelativePath(normMount, normDir);
+        if (rel == "." || string.IsNullOrEmpty(rel))
+            return "root";
+
+        if (!_providers.TryGetValue(accountId, out var provider))
+            return "root";
+
+        await _folderCreateLock.WaitAsync(ct);
+        try
+        {
+            string currentParentId = "root";
+            string currentLocal = normMount;
+            foreach (string segment in rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            {
+                if (string.IsNullOrWhiteSpace(segment)) continue;
+                currentLocal = Path.Combine(currentLocal, segment);
+                string cacheKey = $"{accountId}:{currentLocal}";
+
+                if (_resolvedFolderIds.TryGetValue(cacheKey, out string? cachedId))
+                {
+                    currentParentId = cachedId;
+                    continue;
+                }
+
+                var dirIdentity = _placeholderManager.TryReadFileIdentity(currentLocal);
+                if (dirIdentity is not null)
+                {
+                    _resolvedFolderIds[cacheKey] = dirIdentity.FileId;
+                    currentParentId = dirIdentity.FileId;
+                    continue;
+                }
+
+                var siblings = await provider.ListFolderAsync(currentParentId, ct);
+                CloudItem? match = siblings.FirstOrDefault(i => i.IsFolder && string.Equals(i.Name, segment, StringComparison.OrdinalIgnoreCase));
+                CloudItem remoteFolder = match ?? await provider.CreateFolderAsync(currentParentId, segment, ct);
+
+                if (Directory.Exists(currentLocal) && (File.GetAttributes(currentLocal) & FileAttributes.ReparsePoint) == 0)
+                {
+                    try
+                    {
+                        _placeholderManager.ConvertToPlaceholder(currentLocal, new FileIdentity
+                        {
+                            ProviderId = provider.ProviderId,
+                            AccountId = accountId,
+                            FileId = remoteFolder.Id,
+                            IsEncrypted = remoteFolder.IsEncrypted,
+                            PlaintextSize = 0,
+                            FileSaltBase64 = remoteFolder.EncryptionSaltBase64
+                        });
+                    }
+                    catch
+                    {
+                        // Non-fatal if path is outside a connected Cloud Filter root
+                    }
+                }
+
+                string parentRel = Path.GetRelativePath(normMount, Path.GetDirectoryName(currentLocal) ?? normMount);
+                if (parentRel == ".") parentRel = string.Empty;
+                _metadataIndex.UpsertFolderEntries(
+                    accountId,
+                    normMount,
+                    parentRel,
+                    [remoteFolder],
+                    item => _placeholderManager.ResolveDisplayName(item, _unlockedMasterKey));
+
+                _resolvedFolderIds[cacheKey] = remoteFolder.Id;
+                currentParentId = remoteFolder.Id;
+            }
+
+            return currentParentId;
+        }
+        finally
+        {
+            _folderCreateLock.Release();
+        }
+    }
+
+    private void OnUploadCompleted(UploadTaskItem task, CloudItem uploaded)
+    {
+        bool reclaimedSpace = false;
+        bool freedExternalSource = false;
+        try
+        {
+            _metadataIndex.InvalidateFolderListing(task.AccountId, task.TargetParentFolderId);
+            _readPipeline?.InvalidateFile(task.AccountId, uploaded.Id);
+
+            if (_mountPaths.TryGetValue(task.AccountId, out string? mountPath) &&
+                _providers.TryGetValue(task.AccountId, out var provider))
+            {
+                string normMount = Path.GetFullPath(mountPath).TrimEnd('\\');
+                string normSource = Path.GetFullPath(task.LocalFilePath);
+                bool insideMount = normSource.StartsWith(normMount + "\\", StringComparison.OrdinalIgnoreCase);
+
+                if (insideMount && File.Exists(task.LocalFilePath))
+                {
+                    string parentDir = Path.GetDirectoryName(task.LocalFilePath) ?? mountPath;
+                    string parentRel = Path.GetRelativePath(mountPath, parentDir);
+                    if (parentRel == ".") parentRel = string.Empty;
+
+                    _metadataIndex.UpsertFolderEntries(
+                        task.AccountId,
+                        mountPath,
+                        parentRel,
+                        [uploaded],
+                        item => _placeholderManager.ResolveDisplayName(item, _unlockedMasterKey));
+                    _ = _metadataIndex.SaveAsync();
+
+                    var identity = new FileIdentity
+                    {
+                        ProviderId = provider.ProviderId,
+                        AccountId = task.AccountId,
+                        FileId = uploaded.Id,
+                        IsEncrypted = uploaded.IsEncrypted || task.Encrypt,
+                        PlaintextSize = uploaded.PlaintextSize ?? task.TotalBytes,
+                        FileSaltBase64 = uploaded.EncryptionSaltBase64
+                    };
+
+                    var attrs = File.GetAttributes(task.LocalFilePath);
+                    if ((attrs & FileAttributes.ReparsePoint) == 0)
+                    {
+                        _placeholderManager.ConvertToPlaceholder(task.LocalFilePath, identity);
+                        _placeholderManager.DehydratePlaceholder(task.LocalFilePath);
+                    }
+                    else
+                    {
+                        _placeholderManager.UpdatePlaceholderAndDehydrate(task.LocalFilePath, identity, identity.PlaintextSize);
+                    }
+                    reclaimedSpace = true;
+                }
+                else if (!insideMount && !string.IsNullOrEmpty(uploaded.Id))
+                {
+                    string relDir = string.IsNullOrWhiteSpace(task.TargetMountRelativeDir)
+                        ? string.Empty
+                        : task.TargetMountRelativeDir;
+                    string targetMountDir = string.IsNullOrEmpty(relDir)
+                        ? mountPath
+                        : Path.Combine(mountPath, relDir);
+
+                    Directory.CreateDirectory(targetMountDir);
+                    _placeholderManager.CreatePlaceholders(
+                        targetMountDir,
+                        provider.ProviderId,
+                        task.AccountId,
+                        [uploaded],
+                        _unlockedMasterKey);
+                    _metadataIndex.UpsertFolderEntries(
+                        task.AccountId,
+                        mountPath,
+                        relDir,
+                        [uploaded],
+                        item => _placeholderManager.ResolveDisplayName(item, _unlockedMasterKey));
+                    _ = _metadataIndex.SaveAsync();
+                    reclaimedSpace = true;
+
+                    if (task.DeleteSourceOnSuccess && File.Exists(task.LocalFilePath))
+                    {
+                        File.Delete(task.LocalFilePath);
+                        freedExternalSource = true;
+                        TryPruneEmptyMovedSourceDir(Path.GetDirectoryName(task.LocalFilePath), relDir);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Non-fatal: uploaded safely to cloud even if Explorer holds a transient handle
+        }
+        finally
+        {
+            RecalculateLocalStats();
+            ScheduleQuotaRefresh(task.AccountId, null, _runCts?.Token ?? CancellationToken.None);
+            string note = reclaimedSpace
+                ? (freedExternalSource ? " (Moved · 0 B on disk)" : " (0 B on disk)")
+                : string.Empty;
+            LogActivity($"Uploaded {task.FileName}{(task.Encrypt ? " (Encrypted)" : "")}{note}");
+            StatusChanged?.Invoke();
+        }
+    }
+
+    private static void TryPruneEmptyMovedSourceDir(string? sourceDir, string targetMountRelativeDir)
+    {
+        if (string.IsNullOrWhiteSpace(sourceDir) || string.IsNullOrWhiteSpace(targetMountRelativeDir))
+            return;
+
+        int maxDepth = targetMountRelativeDir.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).Length;
+        string? cur = sourceDir;
+        for (int i = 0; i < maxDepth && !string.IsNullOrEmpty(cur); i++)
+        {
+            try
+            {
+                if (!Directory.Exists(cur) || Directory.EnumerateFileSystemEntries(cur).Any())
+                    break;
+                string? parent = Path.GetDirectoryName(cur);
+                Directory.Delete(cur, recursive: false);
+                cur = parent;
+            }
+            catch
+            {
+                break;
+            }
+        }
+    }
+
+    private void PopulatePlaceholders(string mountPath, ICloudProvider provider, IReadOnlyList<CloudItem> items)
+    {
+        _placeholderManager.CreatePlaceholders(
+            mountPath,
+            provider.ProviderId,
+            provider.AccountId,
+            items,
+            _unlockedMasterKey);
+    }
+
+    private void RecalculateLocalStats()
+    {
+        if (!Directory.Exists(CurrentConfig.SyncRootPath))
+        {
+            Interlocked.Exchange(ref _totalFiles, 0);
+            Interlocked.Exchange(ref _spaceSavedBytes, 0);
+            return;
+        }
+
+        int count = 0;
+        long totalVirtualBytes = 0;
+        var pendingDirs = new Stack<DirectoryInfo>();
+        pendingDirs.Push(new DirectoryInfo(CurrentConfig.SyncRootPath));
+
+        while (pendingDirs.Count > 0)
+        {
+            var dir = pendingDirs.Pop();
+            try
+            {
+                foreach (var fi in dir.EnumerateFiles())
+                {
+                    count++;
+                    totalVirtualBytes += fi.Length;
+                }
+
+                bool isSyncRootParent = string.Equals(
+                    dir.FullName.TrimEnd('\\'),
+                    CurrentConfig.SyncRootPath.TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase);
+
+                foreach (var sub in dir.EnumerateDirectories())
+                {
+                    // Always descend into top-level mount folders (e.g. "Google Drive"); deeper, skip unpopulated offline placeholders.
+                    if (isSyncRootParent || (sub.Attributes & FileAttributes.Offline) == 0)
+                        pendingDirs.Push(sub);
+                }
+            }
+            catch
+            {
+                // Ignore transient or offline cloud placeholder enumeration errors
+            }
+        }
+
+        Interlocked.Exchange(ref _totalFiles, count);
+        Interlocked.Exchange(ref _spaceSavedBytes, totalVirtualBytes);
+    }
+
+    public string GetUniqueSubfolderName(string displayName)
+    {
+        string baseName = PlaceholderManager.SanitizeFileName(displayName);
+        if (string.IsNullOrWhiteSpace(baseName)) baseName = "CloudDrive";
+
+        var used = new HashSet<string>(
+            CurrentConfig.Accounts.Select(a => string.IsNullOrWhiteSpace(a.SyncRootSubfolder) ? a.DisplayName : a.SyncRootSubfolder),
+            StringComparer.OrdinalIgnoreCase);
+
+        if (!used.Contains(baseName)) return baseName;
+        int idx = 2;
+        while (used.Contains($"{baseName} ({idx})"))
+            idx++;
+        return $"{baseName} ({idx})";
+    }
+
+    public async Task<(int Files, int Folders)> EnqueuePathsAsync(
+        IEnumerable<string> localPaths,
+        string accountId,
+        string parentFolderId = "root",
+        bool deleteSourceOnSuccess = false,
+        CancellationToken ct = default)
+    {
+        int fileCount = 0;
+        int folderCount = 0;
+        foreach (string path in localPaths)
+        {
+            if (File.Exists(path))
+            {
+                if (EnqueueUpload(path, accountId, parentFolderId, targetMountRelativeDir: string.Empty, deleteSourceOnSuccess: deleteSourceOnSuccess) is not null)
+                    fileCount++;
+            }
+            else if (Directory.Exists(path))
+            {
+                var (f, d) = await EnqueueDirectoryRecursiveAsync(path, accountId, parentFolderId, string.Empty, deleteSourceOnSuccess, ct);
+                fileCount += f;
+                folderCount += d;
+            }
+        }
+        return (fileCount, folderCount);
+    }
+
+    private async Task<(int Files, int Folders)> EnqueueDirectoryRecursiveAsync(
+        string localDir,
+        string accountId,
+        string parentFolderId,
+        string parentMountRelativeDir,
+        bool deleteSourceOnSuccess,
+        CancellationToken ct)
+    {
+        if (!_providers.TryGetValue(accountId, out var provider))
+            return (0, 0);
+
+        string dirName = Path.GetFileName(localDir.TrimEnd('\\'));
+        var existing = await provider.ListFolderAsync(parentFolderId, ct);
+        CloudItem remoteDir = existing.FirstOrDefault(i => i.IsFolder && string.Equals(i.Name, dirName, StringComparison.OrdinalIgnoreCase))
+                              ?? await provider.CreateFolderAsync(parentFolderId, dirName, ct);
+
+        string relDir = string.IsNullOrEmpty(parentMountRelativeDir)
+            ? dirName
+            : Path.Combine(parentMountRelativeDir, dirName);
+
+        if (_mountPaths.TryGetValue(accountId, out string? mountPath))
+        {
+            string localTargetParent = string.IsNullOrEmpty(parentMountRelativeDir)
+                ? mountPath
+                : Path.Combine(mountPath, parentMountRelativeDir);
+            PopulatePlaceholders(localTargetParent, provider, [remoteDir]);
+        }
+
+        int files = 0;
+        int folders = 1;
+        foreach (string file in Directory.EnumerateFiles(localDir))
+        {
+            if (EnqueueUpload(file, accountId, remoteDir.Id, targetMountRelativeDir: relDir, deleteSourceOnSuccess: deleteSourceOnSuccess) is not null)
+                files++;
+        }
+        foreach (string sub in Directory.EnumerateDirectories(localDir))
+        {
+            var (cf, cd) = await EnqueueDirectoryRecursiveAsync(sub, accountId, remoteDir.Id, relDir, deleteSourceOnSuccess, ct);
+            files += cf;
+            folders += cd;
+        }
+        return (files, folders);
+    }
+
+    private void LogActivity(string message)
+    {
+        string entry = $"[{DateTime.Now:HH:mm:ss}] {message}";
+        _activityLog.Enqueue(entry);
+        while (_activityLog.Count > 25)
+            _activityLog.TryDequeue(out _);
+        ActivityLogged?.Invoke(entry);
+    }
+
+    public IReadOnlyList<string> GetRecentActivity()
+        => _activityLog.Reverse().ToArray();
+
+    public async Task AddGoogleDriveAccountAsync(
+        string displayName,
+        string clientId,
+        string? clientSecret,
+        bool encryptByDefault,
+        CancellationToken ct = default)
+    {
+        var account = new CloudAccountConfig
+        {
+            AccountId = Guid.NewGuid().ToString("N")[..12],
+            ProviderId = "google-drive",
+            DisplayName = displayName,
+            ClientId = clientId,
+            ClientSecret = clientSecret,
+            SyncRootSubfolder = GetUniqueSubfolderName(displayName),
+            EncryptUploadsByDefault = encryptByDefault
+        };
+
+        await RegisterAndMountNewAccountAsync(account, ct);
+    }
+
+    public async Task AddDropboxAccountAsync(
+        string displayName,
+        string appKey,
+        string? appSecret,
+        bool encryptByDefault,
+        CancellationToken ct = default)
+    {
+        var account = new CloudAccountConfig
+        {
+            AccountId = Guid.NewGuid().ToString("N")[..12],
+            ProviderId = "dropbox",
+            DisplayName = displayName,
+            ClientId = appKey,
+            ClientSecret = appSecret,
+            SyncRootSubfolder = GetUniqueSubfolderName(displayName),
+            EncryptUploadsByDefault = encryptByDefault
+        };
+
+        await RegisterAndMountNewAccountAsync(account, ct);
+    }
+
+    public async Task AddOneDriveAccountAsync(
+        string displayName,
+        string clientId,
+        string? clientSecret,
+        bool encryptByDefault,
+        CancellationToken ct = default)
+    {
+        var account = new CloudAccountConfig
+        {
+            AccountId = Guid.NewGuid().ToString("N")[..12],
+            ProviderId = "onedrive",
+            DisplayName = displayName,
+            ClientId = clientId,
+            ClientSecret = clientSecret,
+            SyncRootSubfolder = GetUniqueSubfolderName(displayName),
+            EncryptUploadsByDefault = encryptByDefault
+        };
+
+        await RegisterAndMountNewAccountAsync(account, ct);
+    }
+
+    public async Task AddS3AccountAsync(
+        string displayName,
+        string endpointUrl,
+        string bucket,
+        string region,
+        string accessKeyId,
+        string secretAccessKey,
+        bool encryptByDefault,
+        CancellationToken ct = default)
+    {
+        string accountId = Guid.NewGuid().ToString("N")[..12];
+        await _tokenStore.SaveAsync(accountId, new OAuthTokenSet
+        {
+            AccessToken = secretAccessKey,
+            ExpiresInSeconds = int.MaxValue
+        }, ct);
+
+        var account = new CloudAccountConfig
+        {
+            AccountId = accountId,
+            ProviderId = "s3",
+            DisplayName = displayName,
+            S3Endpoint = endpointUrl.Trim().TrimEnd('/'),
+            S3Bucket = bucket.Trim(),
+            S3Region = string.IsNullOrWhiteSpace(region) ? "auto" : region.Trim(),
+            S3AccessKeyId = accessKeyId.Trim(),
+            SyncRootSubfolder = GetUniqueSubfolderName(displayName),
+            EncryptUploadsByDefault = encryptByDefault
+        };
+
+        await RegisterAndMountNewAccountAsync(account, ct);
+    }
+
+    public async Task AddSftpAccountAsync(
+        string displayName,
+        string host,
+        int port,
+        string username,
+        string? passwordOrPassphrase,
+        string? privateKeyPath,
+        string? remoteBasePath,
+        bool encryptByDefault,
+        CancellationToken ct = default)
+    {
+        string accountId = Guid.NewGuid().ToString("N")[..12];
+        if (!string.IsNullOrEmpty(passwordOrPassphrase))
+        {
+            await _tokenStore.SaveAsync(accountId, new OAuthTokenSet
+            {
+                AccessToken = passwordOrPassphrase,
+                ExpiresInSeconds = int.MaxValue
+            }, ct);
+        }
+
+        var account = new CloudAccountConfig
+        {
+            AccountId = accountId,
+            ProviderId = "sftp",
+            DisplayName = displayName,
+            SftpHost = host,
+            SftpPort = port <= 0 ? 22 : port,
+            SftpUsername = username,
+            SftpPrivateKeyPath = string.IsNullOrWhiteSpace(privateKeyPath) ? null : privateKeyPath.Trim(),
+            SftpRemoteBasePath = string.IsNullOrWhiteSpace(remoteBasePath) ? "/" : remoteBasePath.Trim(),
+            SyncRootSubfolder = GetUniqueSubfolderName(displayName),
+            EncryptUploadsByDefault = encryptByDefault
+        };
+
+        await RegisterAndMountNewAccountAsync(account, ct);
+    }
+
+    private async Task RegisterAndMountNewAccountAsync(CloudAccountConfig account, CancellationToken ct)
+    {
+        CurrentConfig.Accounts.Add(account);
+        await _configStore.SaveAsync(CurrentConfig, ct);
+        try
+        {
+            await MountAccountAsync(account, ct);
+        }
+        catch (Exception ex)
+        {
+            _lastError = $"{account.DisplayName}: {ex.Message}";
+            LogActivity($"Account setup failed: {ex.Message}");
+
+            if (_watchers.TryRemove(account.AccountId, out var watcher)) watcher.Dispose();
+            if (_mounts.TryRemove(account.AccountId, out var mount)) mount.Dispose();
+            if (_mountPaths.TryRemove(account.AccountId, out string? mp)) _registrar.Unregister(mp, account.AccountId);
+            if (_providers.TryRemove(account.AccountId, out var prov)) (prov as IDisposable)?.Dispose();
+
+            CurrentConfig.Accounts.RemoveAll(a => a.AccountId == account.AccountId);
+            await _configStore.SaveAsync(CurrentConfig, ct);
+            throw;
+        }
+    }
+
+    public IReadOnlyList<IndexedCloudEntry> SearchRemoteIndex(string query, int maxResults = 30)
+        => _metadataIndex.Search(query, maxResults);
+
+    public Task PinFileOfflineAsync(string localPath)
+        => Task.Run(() => ApplyToFiles(localPath, _placeholderManager.HydratePlaceholder, includeOfflineSubdirs: true));
+
+    public Task FreeUpSpaceAsync(string localPath)
+        => Task.Run(() => ApplyToFiles(localPath, _placeholderManager.DehydratePlaceholder, includeOfflineSubdirs: false));
+
+    private static void ApplyToFiles(string localPath, Action<string> action, bool includeOfflineSubdirs)
+    {
+        if (File.Exists(localPath))
+        {
+            action(localPath);
+            return;
+        }
+
+        if (!Directory.Exists(localPath))
+            return;
+
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(localPath));
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            try
+            {
+                foreach (var fi in dir.EnumerateFiles())
+                {
+                    try { action(fi.FullName); }
+                    catch { /* Skip non-placeholder or locked files */ }
+                }
+
+                foreach (var sub in dir.EnumerateDirectories())
+                {
+                    if (includeOfflineSubdirs || (sub.Attributes & FileAttributes.Offline) == 0)
+                        pending.Push(sub);
+                }
+            }
+            catch
+            {
+                // Skip offline or inaccessible directories
+            }
+        }
+    }
+
+    public async Task<string?> CreateShareLinkForPathAsync(string localPath, CancellationToken ct = default)
+    {
+        var identity = _placeholderManager.TryReadFileIdentity(localPath);
+        if (identity is null || !_providers.TryGetValue(identity.AccountId, out var provider))
+            return null;
+
+        return await provider.CreateShareLinkAsync(identity.FileId, ct);
+    }
+
+    public async Task<string?> GetWebViewLinkForPathAsync(string localPath, CancellationToken ct = default)
+    {
+        var identity = _placeholderManager.TryReadFileIdentity(localPath);
+        if (identity is null || !_providers.TryGetValue(identity.AccountId, out var provider))
+            return null;
+
+        var meta = await provider.GetMetadataAsync(identity.FileId, ct);
+        return meta?.WebViewLink;
+    }
+
+    public async Task UpdateSyncRootPathAsync(string newPath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(newPath))
+            throw new ArgumentException("Sync root path cannot be empty.", nameof(newPath));
+
+        string fullPath = Path.GetFullPath(newPath.Trim());
+        Directory.CreateDirectory(fullPath);
+        CurrentConfig = CurrentConfig with { SyncRootPath = fullPath };
+        await _configStore.SaveAsync(CurrentConfig, ct);
+        StatusChanged?.Invoke();
+    }
+
+    public async Task UpdateVideoBackdropAsync(bool enabled, CancellationToken ct = default)
+    {
+        CurrentConfig = CurrentConfig with { EnableVideoBackdrop = enabled };
+        await _configStore.SaveAsync(CurrentConfig, ct);
+    }
+
+    public async Task UpdateManifestUrlAsync(string? manifestUrl, CancellationToken ct = default)
+    {
+        string? cleaned = string.IsNullOrWhiteSpace(manifestUrl) ? null : manifestUrl.Trim();
+        CurrentConfig = CurrentConfig with { UpdateManifestUrl = cleaned };
+        await _configStore.SaveAsync(CurrentConfig, ct);
+    }
+
+    public UploadTaskItem? EnqueueUpload(
+        string localFilePath,
+        string accountId,
+        string parentFolderId = "root",
+        bool? encrypt = null,
+        string? existingRemoteFileId = null,
+        string? targetMountRelativeDir = null,
+        bool deleteSourceOnSuccess = false)
+    {
+        if (_uploadQueue is null) return null;
+        var acc = CurrentConfig.Accounts.FirstOrDefault(a => a.AccountId == accountId);
+        bool shouldEncrypt = encrypt ?? acc?.EncryptUploadsByDefault ?? CurrentConfig.EncryptionEnabled;
+        return _uploadQueue.Enqueue(
+            localFilePath,
+            accountId,
+            parentFolderId,
+            shouldEncrypt && IsVaultUnlocked,
+            existingRemoteFileId,
+            targetMountRelativeDir,
+            deleteSourceOnSuccess);
+    }
+
+    public IReadOnlyCollection<UploadTaskItem> GetUploadTasks()
+        => _uploadQueue?.GetTasks() ?? [];
+
+    public void CancelUpload(string taskId)
+        => _uploadQueue?.Cancel(taskId);
+
+    public bool RetryUpload(string taskId)
+        => _uploadQueue?.Retry(taskId) ?? false;
+
+    public int ClearFinishedUploads()
+    {
+        int removed = _uploadQueue?.ClearFinished() ?? 0;
+        if (removed > 0) StatusChanged?.Invoke();
+        return removed;
+    }
+
+    public async Task ClearCacheAsync(CancellationToken ct = default)
+    {
+        if (_cache is not null)
+        {
+            await _cache.ClearAsync(ct);
+            StatusChanged?.Invoke();
+        }
+    }
+
+    public async Task SetPausedAsync(bool paused)
+    {
+        _isPaused = paused;
+        CurrentConfig = CurrentConfig with { IsSyncPaused = paused };
+        await _configStore.SaveAsync(CurrentConfig);
+        StatusChanged?.Invoke();
+    }
+
+    public async Task UpdateMaxCacheBytesAsync(long maxCacheBytes)
+    {
+        CurrentConfig = CurrentConfig with { MaxCacheBytes = maxCacheBytes };
+        await _configStore.SaveAsync(CurrentConfig);
+        if (_cache is not null)
+        {
+            _cache.Dispose();
+            _cache = new DiskLruCacheManager(maxCacheBytes: maxCacheBytes);
+            _readPipeline = new VirtualReadPipeline(_cache, _crypto, CurrentConfig.ReadAheadBytes);
+        }
+        StatusChanged?.Invoke();
+    }
+
+    public SyncStatusSnapshot GetStatus()
+    {
+        var cacheStats = _cache?.GetStats() ?? new CacheStats(0, CurrentConfig.MaxCacheBytes, 0, 0, 0, 0);
+        int activeUploads = _uploadQueue?.GetTasks().Count(t => t.State is UploadState.Queued or UploadState.Uploading or UploadState.Paused) ?? 0;
+
+        return new SyncStatusSnapshot(
+            IsConnected: !_mounts.IsEmpty,
+            IsPaused: _isPaused,
+            SpaceSavedBytes: Math.Max(0, Interlocked.Read(ref _spaceSavedBytes) - cacheStats.TotalCacheBytes),
+            TotalFiles: _totalFiles,
+            CacheUsedBytes: cacheStats.TotalCacheBytes,
+            CacheMaxBytes: cacheStats.MaxCacheBytes,
+            ActiveUploads: activeUploads,
+            RecentFiles: _recentFiles.Reverse().ToArray(),
+            LastError: _lastError);
+    }
+
+    public void Dispose()
+    {
+        _runCts?.Cancel();
+        foreach (var watcher in _watchers.Values)
+            watcher.Dispose();
+        _watchers.Clear();
+        foreach (var mount in _mounts.Values)
+            mount.Dispose();
+        _mounts.Clear();
+        foreach (var provider in _providers.Values)
+            (provider as IDisposable)?.Dispose();
+        _providers.Clear();
+        _cache?.Dispose();
+        _runCts?.Dispose();
+    }
+}

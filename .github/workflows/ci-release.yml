@@ -1,0 +1,66 @@
+name: Build, Test & Release (Windows)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-package:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore & Build Solution
+        run: |
+          dotnet restore SoraDrive.sln
+          dotnet build SoraDrive.sln --configuration Release --no-restore
+
+      - name: Run Unit Tests (Non-CFAPI)
+        run: dotnet test SoraDrive.sln --configuration Release --no-build --filter "Category!=CloudFilter" --verbosity normal
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y
+
+      - name: Build Portable Package & Windows Installer
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files (x86)\Inno Setup 6;$env:PATH"
+          ./scripts/Build-Release.ps1
+          $exe = Get-ChildItem dist/SoraDriveSetup-*.exe | Select-Object -First 1
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v1.0.0' }
+          @{
+            version = $tag
+            downloadUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$($exe.Name)"
+            sha256 = $hash
+          } | ConvertTo-Json | Set-Content dist/version.json
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sora-drive-win-x64
+          path: |
+            dist/SoraDriveSetup-*.exe
+            dist/SoraDrive-win-x64.zip
+            dist/version.json
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SoraDriveSetup-*.exe
+            dist/SoraDrive-win-x64.zip
+            dist/version.json
+          generate_release_notes: true

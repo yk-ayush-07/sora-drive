@@ -1,0 +1,8 @@
+{
+  "googleClientId": "YOUR_GOOGLE_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+  "googleClientSecret": "YOUR_OPTIONAL_GOOGLE_CLIENT_SECRET",
+  "dropboxAppKey": "YOUR_DROPBOX_APP_KEY",
+  "dropboxAppSecret": "YOUR_OPTIONAL_DROPBOX_APP_SECRET",
+  "onedriveClientId": "YOUR_MICROSOFT_ENTRA_CLIENT_ID",
+  "onedriveClientSecret": "YOUR_OPTIONAL_MICROSOFT_CLIENT_SECRET"
+}
