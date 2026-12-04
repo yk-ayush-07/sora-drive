@@ -1,6 +1,6 @@
 # Sora Drive (Windows)
 
-An open-source Windows 10/11 infinite cloud storage drive modeled after FeatherDrive:
+An open-source Windows 10/11 infinite cloud storage drive:
 
 - **Zero-byte Explorer placeholders** via the native Windows Cloud Files API (`cldflt.sys` / `Microsoft.Windows.CsWin32`)
 - **On-demand byte-range streaming** for Google Drive, Dropbox, OneDrive, S3-compatible (AWS S3 / Cloudflare R2 / Backblaze B2), and SFTP (`Range` HTTP requests / SFTP `Seek` + 4 MiB aligned read-ahead)
@@ -35,3 +35,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\Build-Release.ps1"
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Contributors & Acknowledgments
+
+Built with contributions and engineering assistance from:
+- **Antigravity**
+- **Gemini**
+- **Claude**

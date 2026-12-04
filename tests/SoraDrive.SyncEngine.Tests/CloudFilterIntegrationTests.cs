@@ -231,7 +231,7 @@ public class CloudFilterIntegrationTests
     [Fact]
     public async Task ConvertUploadedFileAndDehydrate_ReclaimsDiskSpaceAndStreamsBackPlaintext()
     {
-        string testRoot = Path.Combine(Path.GetTempPath(), $"sora-feather-{Guid.NewGuid():N}");
+        string testRoot = Path.Combine(Path.GetTempPath(), $"sora-cfapi-{Guid.NewGuid():N}");
         string syncDir = Path.Combine(testRoot, "Sync");
         string cacheDir = Path.Combine(testRoot, "Cache");
         Directory.CreateDirectory(syncDir);
@@ -240,7 +240,7 @@ public class CloudFilterIntegrationTests
         var registrar = new SyncRootRegistrar();
         try
         {
-            await registrar.RegisterAsync(syncDir, "feather-acc", "FeatherTest");
+            await registrar.RegisterAsync(syncDir, "cfapi-acc", "CfApiTest");
 
             byte[] masterKey = new byte[32];
             new Random(55).NextBytes(masterKey);
@@ -249,7 +249,7 @@ public class CloudFilterIntegrationTests
             new Random(88).NextBytes(originalPlaintext);
 
             var crypto = new SeekableAesGcmCrypto();
-            var mockProvider = new InMemoryCloudProvider("feather-acc", "movie-clip.bin", []);
+            var mockProvider = new InMemoryCloudProvider("cfapi-acc", "movie-clip.bin", []);
             using var cache = new DiskLruCacheManager(cacheDir, 16 * 1024 * 1024);
             var pipeline = new VirtualReadPipeline(cache, crypto);
             var manager = new PlaceholderManager(crypto);
@@ -273,7 +273,7 @@ public class CloudFilterIntegrationTests
             var identity = new FileIdentity
             {
                 ProviderId = "mock",
-                AccountId = "feather-acc",
+                AccountId = "cfapi-acc",
                 FileId = "file-1",
                 IsEncrypted = true,
                 PlaintextSize = originalPlaintext.Length,
@@ -291,7 +291,7 @@ public class CloudFilterIntegrationTests
         }
         finally
         {
-            registrar.Unregister(syncDir, "feather-acc");
+            registrar.Unregister(syncDir, "cfapi-acc");
             if (Directory.Exists(testRoot))
                 Directory.Delete(testRoot, recursive: true);
         }
