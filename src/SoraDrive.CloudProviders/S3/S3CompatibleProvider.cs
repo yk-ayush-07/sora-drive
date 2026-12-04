@@ -56,7 +56,7 @@ public sealed class S3CompatibleProvider : ICloudProvider
         }
         else if (tokenStore is not null)
         {
-            var stored = tokenStore.LoadAsync(accountId).GetAwaiter().GetResult();
+            var stored = Task.Run(() => tokenStore.LoadAsync(accountId)).GetAwaiter().GetResult();
             _secretAccessKey = stored?.AccessToken ?? string.Empty;
         }
         else
@@ -283,37 +283,56 @@ public sealed class S3CompatibleProvider : ICloudProvider
         long uploaded = 0;
         int partNumber = 1;
 
-        while (uploaded < totalLength)
+        try
         {
-            int toRead = (int)Math.Min(buffer.Length, totalLength - uploaded);
-            int read = await FillBufferAsync(content, buffer, toRead, ct);
-            if (read == 0) break;
+            while (uploaded < totalLength)
+            {
+                int toRead = (int)Math.Min(buffer.Length, totalLength - uploaded);
+                int read = await FillBufferAsync(content, buffer, toRead, ct);
+                if (read == 0) break;
 
-            byte[] partBytes = read == buffer.Length ? buffer : buffer[..read];
-            string query = $"partNumber={partNumber}&uploadId={Uri.EscapeDataString(uploadId)}";
-            using var partResp = await SendSignedAsync(HttpMethod.Put, key, query, partBytes, ct: ct);
-            partResp.EnsureSuccessStatusCode();
+                byte[] partBytes = read == buffer.Length ? buffer : buffer[..read];
+                string query = $"partNumber={partNumber}&uploadId={Uri.EscapeDataString(uploadId)}";
+                using var partResp = await SendSignedAsync(HttpMethod.Put, key, query, partBytes, ct: ct);
+                partResp.EnsureSuccessStatusCode();
 
-            string etag = partResp.Headers.ETag?.Tag ?? "\"part\"";
-            etags.Add((partNumber, etag));
-            uploaded += read;
-            partNumber++;
-            progress?.Report(uploaded);
+                string etag = partResp.Headers.ETag?.Tag ?? "\"part\"";
+                etags.Add((partNumber, etag));
+                uploaded += read;
+                partNumber++;
+                progress?.Report(uploaded);
+            }
+
+            var completeXml = new XElement("CompleteMultipartUpload",
+                etags.Select(p => new XElement("Part",
+                    new XElement("PartNumber", p.PartNumber),
+                    new XElement("ETag", p.ETag))));
+            byte[] completeBytes = Encoding.UTF8.GetBytes(completeXml.ToString(SaveOptions.DisableFormatting));
+
+            using var completeResp = await SendSignedAsync(
+                HttpMethod.Post,
+                key,
+                $"uploadId={Uri.EscapeDataString(uploadId)}",
+                completeBytes,
+                ct: ct);
+            completeResp.EnsureSuccessStatusCode();
         }
-
-        var completeXml = new XElement("CompleteMultipartUpload",
-            etags.Select(p => new XElement("Part",
-                new XElement("PartNumber", p.PartNumber),
-                new XElement("ETag", p.ETag))));
-        byte[] completeBytes = Encoding.UTF8.GetBytes(completeXml.ToString(SaveOptions.DisableFormatting));
-
-        using var completeResp = await SendSignedAsync(
-            HttpMethod.Post,
-            key,
-            $"uploadId={Uri.EscapeDataString(uploadId)}",
-            completeBytes,
-            ct: ct);
-        completeResp.EnsureSuccessStatusCode();
+        catch
+        {
+            try
+            {
+                using var abortResp = await SendSignedAsync(
+                    HttpMethod.Delete,
+                    key,
+                    $"uploadId={Uri.EscapeDataString(uploadId)}",
+                    ct: CancellationToken.None);
+            }
+            catch
+            {
+                // Best-effort abort cleanup for orphaned multipart parts
+            }
+            throw;
+        }
 
         return MapUploadedItem(key, parentFolderId, uploaded);
     }
@@ -434,8 +453,18 @@ public sealed class S3CompatibleProvider : ICloudProvider
             configureHeaders?.Invoke(req);
 
             string canonicalQuery = BuildCanonicalQueryString(queryString);
-            string canonicalHeaders = $"host:{hostHeader}\nx-amz-content-sha256:{payloadHash}\nx-amz-date:{amzDate}\n";
-            const string signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+            var headersToSign = new SortedDictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["host"] = hostHeader
+            };
+            foreach (var h in req.Headers)
+            {
+                if (h.Key.StartsWith("x-amz-", StringComparison.OrdinalIgnoreCase))
+                    headersToSign[h.Key.ToLowerInvariant()] = string.Join(",", h.Value).Trim();
+            }
+
+            string canonicalHeaders = string.Concat(headersToSign.Select(kv => $"{kv.Key}:{kv.Value}\n"));
+            string signedHeaders = string.Join(";", headersToSign.Keys);
 
             string canonicalRequest = $"{method.Method}\n{baseUri.AbsolutePath}\n{canonicalQuery}\n{canonicalHeaders}\n{signedHeaders}\n{payloadHash}";
             string stringToSign = $"AWS4-HMAC-SHA256\n{amzDate}\n{credentialScope}\n{Sha256Hex(Encoding.UTF8.GetBytes(canonicalRequest))}";

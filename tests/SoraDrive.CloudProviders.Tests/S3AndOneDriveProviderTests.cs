@@ -238,6 +238,70 @@ public sealed class S3AndOneDriveProviderTests
         Assert.Equal(payload.AsSpan(8 * 1024 * 1024).ToArray(), tailBytes);
     }
 
+    [Fact]
+    public async Task S3_MoveOrRenameAsync_SignsCopySourceHeader()
+    {
+        string? copyAuth = null;
+        string? copySource = null;
+
+        var handler = new FakeHandler(req =>
+        {
+            if (req.Method == HttpMethod.Put)
+            {
+                copyAuth = req.Headers.TryGetValues("Authorization", out var a) ? a.FirstOrDefault() : null;
+                copySource = req.Headers.TryGetValues("x-amz-copy-source", out var c) ? c.FirstOrDefault() : null;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<CopyObjectResult/>") };
+            }
+            if (req.Method == HttpMethod.Delete)
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+
+            var headResp = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+            headResp.Content.Headers.ContentLength = 123;
+            return headResp;
+        });
+
+        var s3 = new S3CompatibleProvider("s3-1", "My S3", "https://s3.us-east-1.amazonaws.com", "bucket-a", "us-east-1", "AKIA123", "secret123", new HttpClient(handler));
+        var moved = await s3.MoveOrRenameAsync("old/file.txt", "new", "renamed.txt");
+
+        Assert.Equal("new/renamed.txt", moved.Id);
+        Assert.Equal("/bucket-a/old/file.txt", copySource);
+        Assert.NotNull(copyAuth);
+        Assert.Contains("SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-date", copyAuth);
+    }
+
+    [Fact]
+    public async Task S3_UploadAsync_MultipartFailure_AbortsUpload()
+    {
+        bool aborted = false;
+        var handler = new FakeHandler(req =>
+        {
+            if (req.Method == HttpMethod.Post && req.RequestUri!.Query.Contains("uploads="))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""<InitiateMultipartUploadResult><UploadId>up-123</UploadId></InitiateMultipartUploadResult>""")
+                };
+            }
+            if (req.Method == HttpMethod.Put)
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+
+            if (req.Method == HttpMethod.Delete && req.RequestUri!.Query.Contains("uploadId=up-123"))
+            {
+                aborted = true;
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.BadRequest);
+        });
+
+        var s3 = new S3CompatibleProvider("s3-1", "My S3", "https://s3.us-east-1.amazonaws.com", "bucket-a", "us-east-1", "AKIA123", "secret123", new HttpClient(handler));
+        byte[] big = new byte[9 * 1024 * 1024];
+        using var ms = new MemoryStream(big);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => s3.UploadAsync("root", "big.bin", ms, big.Length));
+        Assert.True(aborted);
+    }
+
     private sealed class InMemoryTokenStore : ITokenStore
     {
         private OAuthTokenSet? _token = new()

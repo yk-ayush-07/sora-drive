@@ -745,8 +745,12 @@ public sealed class SoraSyncOrchestrator : IDisposable
         }
 
         _metadataIndex.RemoveAccount(accountId);
+        _accountStates.TryRemove(accountId, out _);
         _accountQuotas.TryRemove(accountId, out _);
         _lastQuotaRefreshUtc.TryRemove(accountId, out _);
+        string folderKeyPrefix = $"{accountId}:";
+        foreach (string key in _resolvedFolderIds.Keys.Where(k => k.StartsWith(folderKeyPrefix, StringComparison.OrdinalIgnoreCase)).ToList())
+            _resolvedFolderIds.TryRemove(key, out _);
         await _metadataIndex.SaveAsync(ct);
 
         CurrentConfig.Accounts.RemoveAll(a => a.AccountId == accountId);

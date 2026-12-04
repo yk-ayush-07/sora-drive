@@ -201,7 +201,7 @@ public sealed class SftpProvider : ICloudProvider, IDisposable
             var client = await EnsureConnectedCoreAsync(ct);
             return await Task.Run(() =>
             {
-                using var remoteStream = client.OpenWrite(targetPath);
+                using var remoteStream = client.Open(targetPath, FileMode.Create, FileAccess.Write);
                 byte[] buffer = new byte[256 * 1024];
                 long uploaded = 0;
                 int read;

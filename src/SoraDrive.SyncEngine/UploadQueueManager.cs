@@ -81,7 +81,19 @@ public sealed class UploadQueueManager
         string? targetMountRelativeDir = null,
         bool deleteSourceOnSuccess = false)
     {
-        var fi = new FileInfo(localFilePath);
+        string normPath = Path.GetFullPath(localFilePath);
+        foreach (var existing in _tasks.Values)
+        {
+            if (existing.State is UploadState.Queued or UploadState.Uploading or UploadState.Paused &&
+                string.Equals(existing.AccountId, accountId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(existing.TargetParentFolderId, targetParentFolderId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(Path.GetFullPath(existing.LocalFilePath), normPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return existing;
+            }
+        }
+
+        var fi = new FileInfo(normPath);
         var item = new UploadTaskItem
         {
             TaskId = Guid.NewGuid().ToString("N"),

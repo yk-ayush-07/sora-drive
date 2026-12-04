@@ -719,6 +719,21 @@ public class UploadAndOrchestratorTests : IDisposable
     }
 
     [Fact]
+    public async Task UploadQueueManager_Enqueue_DeduplicatesActiveSameFileTask()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string localFile = Path.Combine(_tempDir, "dup.bin");
+        await File.WriteAllBytesAsync(localFile, [1, 2, 3, 4]);
+
+        var queue = new UploadQueueManager(new SeekableAesGcmCrypto());
+        var first = queue.Enqueue(localFile, "acc1", "root", encrypt: false);
+        var second = queue.Enqueue(localFile, "acc1", "root", encrypt: false);
+
+        Assert.Same(first, second);
+        Assert.Single(queue.GetTasks());
+    }
+
+    [Fact]
     [Trait("Category", "CloudFilter")]
     public async Task ApplyDeltaChanges_RemoteRenameAndMove_RemovesStalePlaceholders()
     {
