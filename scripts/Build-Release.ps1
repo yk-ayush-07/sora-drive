@@ -3,7 +3,7 @@ param(
     [string]$SignCertPath = "",
     [string]$SignCertPassword = "",
     [string]$SignCertThumbprint = "",
-    [string]$TimestampUrl = "http://timestamp.digicert.com"
+    [string]$TimestampUrl = "https://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"

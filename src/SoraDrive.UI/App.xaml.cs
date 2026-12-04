@@ -244,8 +244,7 @@ public partial class App : System.Windows.Application
                 case "browser":
                     string? webUrl = await _orchestrator.GetWebViewLinkForPathAsync(filePath);
                     if (!string.IsNullOrEmpty(webUrl) &&
-                        (webUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                         webUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
+                        webUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                     {
                         Process.Start(new ProcessStartInfo(webUrl) { UseShellExecute = true });
                     }

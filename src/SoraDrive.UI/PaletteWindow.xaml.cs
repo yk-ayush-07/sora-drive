@@ -283,7 +283,7 @@ public partial class PaletteWindow : Window
         try
         {
             string? url = await _orchestrator.GetWebViewLinkForPathAsync(path);
-            if (!string.IsNullOrEmpty(url) && (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
+            if (!string.IsNullOrEmpty(url) && url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
                 Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
                 Hide();
