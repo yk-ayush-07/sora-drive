@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using SoraDrive.Core.Interfaces;
 using SoraDrive.Core.Models;
+using SoraDrive.Core.Services;
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Storage.CloudFilters;
@@ -14,6 +17,15 @@ namespace SoraDrive.SyncEngine;
 /// </summary>
 public sealed class CloudFilterSyncProvider : IDisposable
 {
+    // Bounded backpressure for concurrent CFAPI data transfers so heavy
+    // parallel random reads (games / IDEs / NLEs) stay fast without
+    // threadpool starvation.
+    private const int MaxConcurrentTransfers = 8;
+    // Fetch timeout guard: stalled network fetches must never wedge kernel
+    // callbacks indefinitely; on timeout we report a proper CFAPI failure status.
+    private const int FetchTimeoutMs = 30_000;
+    private const int MaxFetchRetries = 2;
+
     private readonly string _syncRootPath;
     private readonly ICloudProvider _cloudProvider;
     private readonly VirtualReadPipeline _readPipeline;
@@ -21,6 +33,10 @@ public sealed class CloudFilterSyncProvider : IDisposable
     private readonly Func<byte[]?> _getMasterKey;
     private readonly Func<bool> _isPaused;
     private readonly Func<string, IReadOnlyList<CloudItem>?>? _tryGetCachedFolder;
+    private readonly StorageMetricsCollector? _metrics;
+    // Limits concurrent in-flight CF_OPERATION_TYPE_TRANSFER_DATA transfers.
+    private SemaphoreSlim _transferSemaphore = new(MaxConcurrentTransfers, MaxConcurrentTransfers);
+    private int _transferSemaphoreDisposed;
     private readonly ConcurrentDictionary<long, CancellationTokenSource> _activeFetches = new();
     private readonly ConcurrentDictionary<string, byte> _suppressedDeletes = new(StringComparer.OrdinalIgnoreCase);
 
@@ -31,6 +47,16 @@ public sealed class CloudFilterSyncProvider : IDisposable
     private readonly List<CF_CALLBACK> _pinnedDelegates = [];
     private CF_CONNECTION_KEY _connectionKey;
     private bool _connected;
+
+    // TEMP-DIAGNOSTIC (Phase 3 QA): callback observability for rename/delete.
+    private int _renameCallbackCount;
+    private int _deleteCallbackCount;
+    private int _lastRenameIdentityLength = -1;
+    private int _lastDeleteIdentityLength = -1;
+    public int RenameCallbackCount => Volatile.Read(ref _renameCallbackCount);
+    public int DeleteCallbackCount => Volatile.Read(ref _deleteCallbackCount);
+    public int LastRenameIdentityLength => Volatile.Read(ref _lastRenameIdentityLength);
+    public int LastDeleteIdentityLength => Volatile.Read(ref _lastDeleteIdentityLength);
 
     public event Action<string>? FileAccessed;
     public event Action<string>? ErrorOccurred;
@@ -54,7 +80,8 @@ public sealed class CloudFilterSyncProvider : IDisposable
         PlaceholderManager placeholderManager,
         Func<byte[]?> getMasterKey,
         Func<bool>? isPaused = null,
-        Func<string, IReadOnlyList<CloudItem>?>? tryGetCachedFolder = null)
+        Func<string, IReadOnlyList<CloudItem>?>? tryGetCachedFolder = null,
+        StorageMetricsCollector? metrics = null)
     {
         _syncRootPath = syncRootPath;
         _cloudProvider = cloudProvider;
@@ -63,6 +90,7 @@ public sealed class CloudFilterSyncProvider : IDisposable
         _getMasterKey = getMasterKey;
         _isPaused = isPaused ?? (() => false);
         _tryGetCachedFolder = tryGetCachedFolder;
+        _metrics = metrics;
     }
 
     /// <summary>
@@ -79,6 +107,16 @@ public sealed class CloudFilterSyncProvider : IDisposable
     public unsafe void Connect()
     {
         if (_connected) return;
+
+        // Support Dispose() -> Connect() on the same instance (mount/unmount
+        // lifecycle): recreate the transfer semaphore disposed by Dispose()
+        // and drop any stale cancelled fetch entries from the prior connection.
+        if (Volatile.Read(ref _transferSemaphoreDisposed) == 1)
+        {
+            _transferSemaphore = new SemaphoreSlim(MaxConcurrentTransfers, MaxConcurrentTransfers);
+            Volatile.Write(ref _transferSemaphoreDisposed, 0);
+            _activeFetches.Clear();
+        }
 
         CF_CALLBACK fetchDataCb = OnFetchData;
         CF_CALLBACK cancelFetchCb = OnCancelFetchData;
@@ -144,6 +182,15 @@ public sealed class CloudFilterSyncProvider : IDisposable
         HydrationTrace?.Invoke(callerProcess, filePath, reqOffset, reqLength);
 
         long requestKey = infoCopy.RequestKey;
+
+        // Per-RequestKey cancellation coalescing: cancel any in-flight fetch for
+        // the same RequestKey before starting a new one, then release its CTS.
+        if (_activeFetches.TryRemove(requestKey, out var previousCts))
+        {
+            previousCts.Cancel();
+            previousCts.Dispose();
+        }
+
         var cts = new CancellationTokenSource();
         _activeFetches[requestKey] = cts;
 
@@ -161,49 +208,75 @@ public sealed class CloudFilterSyncProvider : IDisposable
     {
         long cursor = reqOffset;
         long remaining = reqLength;
+        var stopwatch = Stopwatch.StartNew();
 
         try
         {
+            // Timeout guard: link a hard fetch timeout with the fetch CTS so a
+            // stalled network fetch can never wedge the kernel callback forever.
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(FetchTimeoutMs));
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, timeoutCts.Token);
+
             const int chunkStep = 4 * 1024 * 1024;
             long progressTotal = Math.Max(1L, reqLength);
             PInvoke.CfReportProviderProgress(infoCopy.ConnectionKey, infoCopy.TransferKey, progressTotal, 0);
 
-            while (remaining > 0 && !cts.Token.IsCancellationRequested)
+            if (_metrics is not null)
+                _metrics.IncrementActiveTransfers();
+
+            while (remaining > 0 && !linkedCts.Token.IsCancellationRequested)
             {
                 int toRead = (int)Math.Min(chunkStep, remaining);
                 byte[]? masterKey = _getMasterKey();
-                _readPipeline.TriggerPrefetch(
-                    _cloudProvider,
-                    identity,
-                    cursor + toRead,
-                    chunkStep,
-                    masterKey,
-                    cts.Token);
 
-                byte[] data = await _readPipeline.ReadPlaintextRangeAsync(
-                    _cloudProvider,
-                    identity,
-                    cursor,
-                    toRead,
-                    masterKey,
-                    cts.Token);
+                // Backpressure: bound concurrent CFAPI data transfers.
+                // Capture the semaphore instance so a concurrent Dispose()/re-Connect()
+                // swapping the field cannot make this fetch release the wrong semaphore.
+                var transferSemaphore = _transferSemaphore;
+                await transferSemaphore.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                try
+                {
+                    _readPipeline.TriggerPrefetch(
+                        _cloudProvider,
+                        identity,
+                        cursor + toRead,
+                        chunkStep,
+                        masterKey,
+                        linkedCts.Token);
 
-                if (data.Length == 0)
-                    break;
+                    byte[] data = await ReadWithRetriesAsync(
+                        _cloudProvider, identity, cursor, toRead, masterKey, linkedCts.Token);
 
-                TransferChunk(infoCopy, cursor, data);
-                HydrationTrace?.Invoke("TransferChunk", filePath, cursor, data.Length);
-                cursor += data.Length;
-                remaining -= data.Length;
+                    if (data.Length == 0)
+                        break;
 
-                long completedProgress = Math.Min(progressTotal, cursor - reqOffset);
-                PInvoke.CfReportProviderProgress(infoCopy.ConnectionKey, infoCopy.TransferKey, progressTotal, completedProgress);
+                    TransferChunk(infoCopy, cursor, data);
+                    HydrationTrace?.Invoke("TransferChunk", filePath, cursor, data.Length);
+                    cursor += data.Length;
+                    remaining -= data.Length;
+
+                    long completedProgress = Math.Min(progressTotal, cursor - reqOffset);
+                    PInvoke.CfReportProviderProgress(infoCopy.ConnectionKey, infoCopy.TransferKey, progressTotal, completedProgress);
+                }
+                finally
+                {
+                    try { transferSemaphore.Release(); }
+                    catch (SemaphoreFullException) { /* released after a reconnect swap */ }
+                    catch (ObjectDisposedException) { /* semaphore disposed mid-fetch */ }
+                }
             }
 
-            if (remaining > 0)
+            if (remaining > 0 && !linkedCts.Token.IsCancellationRequested)
             {
                 CompleteTransferFailure(infoCopy, cursor, remaining);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Fetch was cancelled (kernel CANCEL_FETCH_DATA) or timed out:
+            // report a proper CFAPI failure status for the outstanding range.
+            if (remaining > 0)
+                CompleteTransferFailure(infoCopy, cursor, remaining);
         }
         catch (CloudReauthRequiredException ex)
         {
@@ -220,17 +293,78 @@ public sealed class CloudFilterSyncProvider : IDisposable
         }
         finally
         {
-            _activeFetches.TryRemove(requestKey, out _);
+            stopwatch.Stop();
+
+            // Telemetry: record bytes downloaded through CFAPI and the read
+            // latency sample, plus track active hydration count.
+            if (_metrics is not null)
+            {
+                long transferred = Math.Max(0, reqLength - remaining);
+                if (transferred > 0)
+                    _metrics.RecordCloudDownload(transferred);
+                _metrics.RecordReadLatency(stopwatch.Elapsed.TotalMilliseconds);
+                _metrics.DecrementActiveTransfers();
+            }
+
+            // Release only THIS fetch's CTS entry for RequestKey (never clobber a newer coalesced fetch).
+            ((ICollection<KeyValuePair<long, CancellationTokenSource>>)_activeFetches)
+                .Remove(new KeyValuePair<long, CancellationTokenSource>(requestKey, cts));
             cts.Dispose();
         }
     }
 
-    private unsafe void OnCancelFetchData(CF_CALLBACK_INFO* callbackInfo, CF_CALLBACK_PARAMETERS* callbackParameters)
+    private async Task<byte[]> ReadWithRetriesAsync(
+        ICloudProvider provider,
+        FileIdentity identity,
+        long offset,
+        int length,
+        byte[]? masterKey,
+        CancellationToken ct)
     {
-        if (_activeFetches.TryRemove(callbackInfo->RequestKey, out var cts))
+        int retries = 0;
+        for (;;)
+        {
+            try
+            {
+                return await _readPipeline.ReadPlaintextRangeAsync(
+                    provider, identity, offset, length, masterKey, ct: ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (retries < MaxFetchRetries && IsTransient(ex))
+            {
+                retries++;
+                // Brief backoff before retrying a transient network fetch so a
+                // momentary blip doesn't fail the whole hydration.
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * retries), ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static bool IsTransient(Exception ex)
+    {
+        // OperationCanceledException is deliberately excluded: a fetch cancelled
+        // by the kernel (CANCEL_FETCH_DATA) or a timeout must fail fast, not retry.
+        return ex is IOException
+            || ex is System.Net.Http.HttpRequestException
+            || ex is System.Net.Sockets.SocketException;
+    }
+
+    private unsafe void OnCancelFetchData(CF_CALLBACK_INFO* callbackInfo, CF_CALLBACK_PARAMETERS* callbackParameters)
+        => CancelFetchRequest(callbackInfo->RequestKey);
+
+    /// <summary>
+    /// Cancels an in-flight fetch identified by its CFAPI <paramref name="requestKey"/>.
+    /// Called by the kernel <c>CANCEL_FETCH_DATA</c> callback and safe to invoke directly.
+    /// </summary>
+    public bool CancelFetchRequest(long requestKey)
+    {
+        if (_activeFetches.TryRemove(requestKey, out var cts))
         {
             cts.Cancel();
+            // The CTS is disposed by the owning fetch task's finally block once
+            // it observes the cancellation, avoiding a use-after-dispose race.
+            return true;
         }
+        return false;
     }
 
     private unsafe void OnFetchPlaceholders(CF_CALLBACK_INFO* callbackInfo, CF_CALLBACK_PARAMETERS* callbackParameters)
@@ -280,6 +414,8 @@ public sealed class CloudFilterSyncProvider : IDisposable
 
     private unsafe void OnNotifyDelete(CF_CALLBACK_INFO* callbackInfo, CF_CALLBACK_PARAMETERS* callbackParameters)
     {
+        Interlocked.Increment(ref _deleteCallbackCount);
+        Volatile.Write(ref _lastDeleteIdentityLength, (int)callbackInfo->FileIdentityLength);
         var idBytes = new ReadOnlySpan<byte>(callbackInfo->FileIdentity, (int)callbackInfo->FileIdentityLength);
         FileIdentity? identity = FileIdentity.FromBytes(idBytes);
         if (identity is null) return;
@@ -316,6 +452,8 @@ public sealed class CloudFilterSyncProvider : IDisposable
 
     private unsafe void OnNotifyRename(CF_CALLBACK_INFO* callbackInfo, CF_CALLBACK_PARAMETERS* callbackParameters)
     {
+        Interlocked.Increment(ref _renameCallbackCount);
+        Volatile.Write(ref _lastRenameIdentityLength, (int)callbackInfo->FileIdentityLength);
         var idBytes = new ReadOnlySpan<byte>(callbackInfo->FileIdentity, (int)callbackInfo->FileIdentityLength);
         FileIdentity? identity = FileIdentity.FromBytes(idBytes);
         if (identity is null) return;
@@ -475,12 +613,18 @@ public sealed class CloudFilterSyncProvider : IDisposable
     public void Dispose()
     {
         foreach (var cts in _activeFetches.Values)
-            cts.Cancel();
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { /* already disposed by its fetch task */ }
+        }
 
         if (_connected)
         {
             PInvoke.CfDisconnectSyncRoot(_connectionKey);
             _connected = false;
         }
+
+        if (Interlocked.Exchange(ref _transferSemaphoreDisposed, 1) == 0)
+            _transferSemaphore.Dispose();
     }
 }

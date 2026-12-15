@@ -1,0 +1,80 @@
+{
+  "SyncRootPath": "C:\\Users\\YOUR_USERNAME\\SoraDrive",
+  "MaxCacheBytes": 2147483648,
+  "ReadAheadBytes": 4194304,
+  "EncryptionEnabled": true,
+  "IsSyncPaused": false,
+  "EnableVideoBackdrop": true,
+  "VirtualDriveLetter": null,
+  "UpdateManifestUrl": null,
+  "WorkloadProfile": "Balanced",
+  "WriteMode": "WriteBack",
+  "EncryptCacheAtRest": true,
+  "EnableCacheCompression": true,
+  "MaxMemoryCacheBytes": 268435456,
+  "MaxUploadBandwidthKbps": 0,
+  "MaxDownloadBandwidthKbps": 0,
+  "PinnedPaths": [],
+  "PinnedGames": [
+    {
+      "FolderPath": "C:\\Games\\YOUR_GAME",
+      "GameName": "Your Game",
+      "Enabled": true,
+      "AddedUtc": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "EnableAutoGameDetection": true,
+  "ChunkSizeTierSmallBytes": 65536,
+  "ChunkSizeTierMediumBytes": 524288,
+  "ChunkSizeTierLargeBytes": 4194304,
+  "MinFreeDiskSpaceBytes": 2147483648,
+  "Accounts": [
+    {
+      "AccountId": "example-google-drive",
+      "ProviderId": "google-drive",
+      "DisplayName": "Example Google Drive",
+      "Email": "you@example.com",
+      "ClientId": "YOUR_GOOGLE_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+      "ClientSecret": null,
+      "SyncRootSubfolder": "GoogleDrive",
+      "EncryptUploadsByDefault": true,
+      "EncryptFolderNames": false
+    },
+    {
+      "AccountId": "example-gcs",
+      "ProviderId": "gcs",
+      "DisplayName": "Example Google Cloud Storage",
+      "GcsBucket": "YOUR_GCS_BUCKET",
+      "GcsPrefix": "sora-drive/",
+      "GcsCredentialsPath": "C:\\Users\\YOUR_USERNAME\\.config\\gcloud\\application_default_credentials.json",
+      "SyncRootSubfolder": "GCS",
+      "EncryptUploadsByDefault": true,
+      "EncryptFolderNames": false
+    },
+    {
+      "AccountId": "example-s3",
+      "ProviderId": "s3",
+      "DisplayName": "Example S3-compatible storage",
+      "S3Endpoint": "https://YOUR_S3_ENDPOINT.example.com",
+      "S3Bucket": "YOUR_S3_BUCKET",
+      "S3Region": "YOUR_S3_REGION",
+      "S3AccessKeyId": "YOUR_S3_ACCESS_KEY_ID",
+      "SyncRootSubfolder": "S3",
+      "EncryptUploadsByDefault": true,
+      "EncryptFolderNames": false
+    },
+    {
+      "AccountId": "example-sftp",
+      "ProviderId": "sftp",
+      "DisplayName": "Example SFTP",
+      "SftpHost": "YOUR_SFTP_HOST",
+      "SftpPort": 22,
+      "SftpUsername": "YOUR_SFTP_USERNAME",
+      "SftpPrivateKeyPath": "C:\\Users\\YOUR_USERNAME\\.ssh\\id_ed25519",
+      "SftpRemoteBasePath": "/srv/sora-drive",
+      "SyncRootSubfolder": "SFTP",
+      "EncryptUploadsByDefault": true,
+      "EncryptFolderNames": false
+    }
+  ]
+}

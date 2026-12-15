@@ -170,6 +170,28 @@ public sealed class KeyManager
         return masterKey;
     }
 
+    /// <summary>
+    /// Rotates the wrapping of the existing master key: re-wraps it under the same
+    /// passphrase with a fresh Argon2id salt. The master key itself is preserved
+    /// (no data loss), so all previously encrypted cloud files remain decryptable.
+    /// </summary>
+    public byte[] RotateWrapping(string passphrase, bool rememberWithDpapi = true)
+    {
+        if (string.IsNullOrWhiteSpace(passphrase))
+            throw new ArgumentException("Passphrase cannot be empty.", nameof(passphrase));
+
+        byte[] masterKey = UnlockWithPassphrase(passphrase);
+        SaveMasterKey(masterKey, passphrase, rememberWithDpapi);
+        return masterKey;
+    }
+
+    /// <summary>Async wrapper around <see cref="RotateWrapping"/>.</summary>
+    public Task<byte[]> RotateWrappingAsync(string passphrase, bool rememberWithDpapi = true, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(RotateWrapping(passphrase, rememberWithDpapi));
+    }
+
     private static byte[] DeriveArgon2idKey(string passphrase, byte[] salt, int memoryKb, int iterations, int parallelism)
     {
         using var argon2 = new Argon2id(Encoding.UTF8.GetBytes(passphrase))

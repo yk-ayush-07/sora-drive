@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using SoraDrive.Core.Models;
 using SoraDrive.SyncEngine;
+using SoraDrive.UI.ViewModels;
 using WinForms = System.Windows.Forms;
 
 namespace SoraDrive.UI;
@@ -12,6 +14,9 @@ public partial class MainWindow : Window
 {
     private readonly SoraSyncOrchestrator _orchestrator;
     private readonly System.Windows.Threading.DispatcherTimer _refreshCoalesceTimer;
+    private readonly System.Windows.Threading.DispatcherTimer _perfLiveTimer;
+    private readonly PerformanceDashboardViewModel _perfViewModel;
+    private bool _perfTabActive;
     private VideoBackdropRenderer? _backdropRenderer;
     private PaletteWindow? _paletteWindow;
     private Core.Services.ReleaseUpdateInfo? _availableUpdate;
@@ -47,6 +52,22 @@ public partial class MainWindow : Window
         SyncCacheComboSelection();
         RefreshShellFlags();
         RefreshUi();
+
+        // Performance dashboard ViewModel (decoupled from WPF HWND, unit-testable).
+        var emptySnapshot = new PerformanceSnapshot();
+        var emptyStatus = new SyncStatusSnapshot(false, false, 0, 0, 0, 0, 0, [], null);
+        _perfViewModel = new PerformanceDashboardViewModel(emptySnapshot, emptyStatus, [], new Dictionary<string, GameReadinessReport>());
+
+        // Perf live timer: ~1s tick, runs only while the Performance tab is active.
+        _perfLiveTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        _perfLiveTimer.Tick += (_, _) =>
+        {
+            if (_perfTabActive)
+                RefreshPerfUi();
+        };
 
         _orchestrator.StatusChanged += ScheduleRefreshUi;
         ContentRendered += OnFirstContentRendered;
@@ -138,7 +159,7 @@ public partial class MainWindow : Window
         if (!Core.Services.UpdateChecker.IsDirectInstallerUrl(info.DownloadUrl))
         {
             if (Uri.TryCreate(info.DownloadUrl, UriKind.Absolute, out var uri) &&
-                (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+                uri.Scheme == Uri.UriSchemeHttps)
             {
                 Process.Start(new ProcessStartInfo(info.DownloadUrl) { UseShellExecute = true });
             }
@@ -196,6 +217,22 @@ public partial class MainWindow : Window
             int.TryParse(rb.Tag?.ToString(), out int idx))
         {
             WorkspaceTabs.SelectedIndex = idx;
+            SetPerfTabActive(idx == 4);
+        }
+    }
+
+    private void SetPerfTabActive(bool active)
+    {
+        if (_perfTabActive == active) return;
+        _perfTabActive = active;
+        if (active)
+        {
+            _perfLiveTimer.Start();
+            RefreshPerfUi();
+        }
+        else
+        {
+            _perfLiveTimer.Stop();
         }
     }
 
@@ -227,15 +264,15 @@ public partial class MainWindow : Window
                 ClientIdBox.Text = gcid.GetString()!;
             if ((doc.RootElement.TryGetProperty("googleClientSecret", out var gcsec) || doc.RootElement.TryGetProperty("clientSecret", out gcsec)) &&
                 !string.IsNullOrWhiteSpace(gcsec.GetString()))
-                ClientSecretBox.Text = gcsec.GetString()!;
+                ClientSecretBox.Password = gcsec.GetString()!;
             if (doc.RootElement.TryGetProperty("dropboxAppKey", out var dak) && !string.IsNullOrWhiteSpace(dak.GetString()))
                 DropboxAppKeyBox.Text = dak.GetString()!;
             if (doc.RootElement.TryGetProperty("dropboxAppSecret", out var dsec) && !string.IsNullOrWhiteSpace(dsec.GetString()))
-                DropboxAppSecretBox.Text = dsec.GetString()!;
+                DropboxAppSecretBox.Password = dsec.GetString()!;
             if (doc.RootElement.TryGetProperty("onedriveClientId", out var ocid) && !string.IsNullOrWhiteSpace(ocid.GetString()))
                 OneDriveClientIdBox.Text = ocid.GetString()!;
             if (doc.RootElement.TryGetProperty("onedriveClientSecret", out var osec) && !string.IsNullOrWhiteSpace(osec.GetString()))
-                OneDriveClientSecretBox.Text = osec.GetString()!;
+                OneDriveClientSecretBox.Password = osec.GetString()!;
         }
         catch
         {
@@ -387,6 +424,243 @@ public partial class MainWindow : Window
         ActivityList.ItemsSource = activity.Count > 0 ? activity : new[] { "Waiting for cloud connection or streaming activity..." };
 
         _suppressEvents = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Performance Dashboard
+    // ------------------------------------------------------------------
+
+    private void RefreshPerfUi()
+    {
+        if (!_perfTabActive) return;
+        try
+        {
+            var snapshot = _orchestrator.GetPerformanceSnapshot();
+            var status = _orchestrator.GetStatus();
+
+            // Pinned games (genuine, from Gaming Mode).
+            var pinnedGames = _orchestrator.GamingMode.PinnedGames;
+
+            _perfViewModel.Refresh(snapshot, status);
+            _perfViewModel.SetPinnedGames(pinnedGames);
+
+            // Push formatted live metrics to the text blocks.
+            Dispatcher.InvokeAsync(() =>
+            {
+                PerfCacheReadSpeed.Text = _perfViewModel.CacheReadSpeed;
+                PerfCloudDownloadSpeed.Text = _perfViewModel.CloudDownloadSpeed;
+                PerfCloudUploadSpeed.Text = _perfViewModel.CloudUploadSpeed;
+                PerfCacheHitRatio.Text = _perfViewModel.CacheHitRatio;
+                PerfCacheUtilization.Text = _perfViewModel.CacheUtilizationBytes
+                    + $" ({_perfViewModel.CacheUtilizationPercent})";
+                PerfActiveTransfers.Text = _perfViewModel.ActiveTransfers;
+                PerfPendingSyncOps.Text = _perfViewModel.PendingSyncOps;
+            });
+        }
+        catch
+        {
+            // Best-effort perf refresh; never crash the UI on telemetry errors.
+        }
+    }
+
+    private async void WorkloadProfileCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressEvents || !IsLoaded) return;
+        if (WorkloadProfileCombo.SelectedItem is ComboBoxItem item &&
+            Enum.TryParse<WorkloadProfile>(item.Tag?.ToString(), out var profile))
+        {
+            try
+            {
+                await _orchestrator.SetWorkloadProfileAsync(profile);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Failed to apply workload profile: {ex.Message}", "Sora Drive",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+    }
+
+    private void BackgroundSyncCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressEvents || !IsLoaded) return;
+        if (BackgroundSyncCheck.IsChecked == true)
+            _orchestrator.PauseBackgroundSync();
+        else
+            _orchestrator.ResumeBackgroundSync();
+    }
+
+    private void OfflineModeCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressEvents || !IsLoaded) return;
+        if (OfflineModeCheck.IsChecked == true)
+            _orchestrator.EnterOfflineMode();
+        else
+            _orchestrator.ExitOfflineMode();
+    }
+
+    private async void CacheWriteModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressEvents || !IsLoaded) return;
+        if (CacheWriteModeCombo.SelectedItem is ComboBoxItem item)
+        {
+            var mode = item.Tag?.ToString() switch
+            {
+                "WriteThrough" => CacheWriteMode.WriteThrough,
+                _ => CacheWriteMode.WriteBack
+            };
+            try
+            {
+                await _orchestrator.SetWriteModeAsync(mode);
+            }
+            catch (Exception ex)
+            {
+                System.Windows.MessageBox.Show($"Failed to set cache write mode: {ex.Message}", "Sora Drive",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+    }
+
+    private async void VerifyCacheIntegrity_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var report = await _orchestrator.VerifyCacheIntegrityAsync();
+            System.Windows.MessageBox.Show(
+                $"Cache integrity verified.\nBlocks: {report.TotalBlocks}\nVerified: {report.Verified}\nCorrupted purged: {report.CorruptedPurged}",
+                "Sora Drive", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Cache integrity check failed: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void ExportTelemetry_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var snapshot = _orchestrator.GetPerformanceSnapshot();
+            var csv = _perfViewModel.ExportMetricsCsv(snapshot);
+            var json = _perfViewModel.ExportMetricsJson(snapshot);
+
+            var dlg = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "Export Performance Metrics",
+                FileName = "sora-metrics.json",
+                DefaultExt = ".json",
+                Filter = "JSON (*.json)|*.json|CSV (*.csv)|*.csv|All Files (*.*)|*.*"
+            };
+            if (dlg.ShowDialog() == true)
+            {
+                if (dlg.FilterIndex == 2)
+                    File.WriteAllText(dlg.FileName, csv);
+                else
+                    File.WriteAllText(dlg.FileName, json);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Export failed: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void PinGameFolder_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var dlg = new WinForms.FolderBrowserDialog
+            {
+                Description = "Select Game Folder to Pin",
+            };
+            if (dlg.ShowDialog() == WinForms.DialogResult.OK)
+            {
+                string folder = dlg.SelectedPath;
+                string gameName = System.IO.Path.GetFileName(folder);
+                await _orchestrator.PinGameAsync(folder, gameName);
+                RefreshPerfUi();
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Failed to pin game folder: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void VerifyReadiness_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var pinned = _orchestrator.GamingMode.PinnedGames;
+            if (pinned.Count == 0)
+            {
+                System.Windows.MessageBox.Show("No pinned games. Pin a game folder first.", "Sora Drive",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var game = pinned[0];
+            var report = await _orchestrator.VerifyGameReadinessAsync(game.FolderPath, game.GameName);
+            var reports = new Dictionary<string, GameReadinessReport> { [game.FolderPath] = report };
+            _perfViewModel.SetReadinessReports(reports);
+            System.Windows.MessageBox.Show(
+                $"Readiness for '{game.GameName}':\nHydrated: {report.HydratedFiles}/{report.TotalFiles}\nBytes: {FormatBytes(report.HydratedBytes)}/{FormatBytes(report.TotalBytes)}\nReady: {report.IsReady}\nMissing: {report.MissingFiles}\nCorrupt: {report.CorruptFiles}",
+                "Sora Drive", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Readiness check failed: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void HydrateGame_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var pinned = _orchestrator.GamingMode.PinnedGames;
+            if (pinned.Count == 0)
+            {
+                System.Windows.MessageBox.Show("No pinned games. Pin a game folder first.", "Sora Drive",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var game = pinned[0];
+            await _orchestrator.HydrateGameAsync(game.FolderPath);
+            var report = await _orchestrator.VerifyGameReadinessAsync(game.FolderPath, game.GameName);
+            var reports = new Dictionary<string, GameReadinessReport> { [game.FolderPath] = report };
+            _perfViewModel.SetReadinessReports(reports);
+            RefreshPerfUi();
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Hydration failed: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void UnpinGame_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var pinned = _orchestrator.GamingMode.PinnedGames;
+            if (pinned.Count == 0)
+            {
+                System.Windows.MessageBox.Show("No pinned games to unpin.", "Sora Drive",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var game = pinned[0];
+            await _orchestrator.UnpinGameAsync(game.FolderPath);
+            RefreshPerfUi();
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show($"Unpin failed: {ex.Message}", "Sora Drive",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
     }
 
     private void SyncDriveLetterSelection()
@@ -699,7 +973,7 @@ public partial class MainWindow : Window
     {
         string clientId = ClientIdBox.Text.Trim();
         string displayName = AccountNameBox.Text.Trim();
-        string? secret = string.IsNullOrWhiteSpace(ClientSecretBox.Text) ? null : ClientSecretBox.Text.Trim();
+        string? secret = string.IsNullOrWhiteSpace(ClientSecretBox.Password) ? null : ClientSecretBox.Password.Trim();
 
         if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(displayName))
         {
@@ -725,7 +999,7 @@ public partial class MainWindow : Window
     {
         string appKey = DropboxAppKeyBox.Text.Trim();
         string displayName = DropboxNameBox.Text.Trim();
-        string? appSecret = string.IsNullOrWhiteSpace(DropboxAppSecretBox.Text) ? null : DropboxAppSecretBox.Text.Trim();
+        string? appSecret = string.IsNullOrWhiteSpace(DropboxAppSecretBox.Password) ? null : DropboxAppSecretBox.Password.Trim();
 
         if (string.IsNullOrEmpty(appKey) || string.IsNullOrEmpty(displayName))
         {
@@ -751,7 +1025,7 @@ public partial class MainWindow : Window
     {
         string clientId = OneDriveClientIdBox.Text.Trim();
         string displayName = OneDriveNameBox.Text.Trim();
-        string? secret = string.IsNullOrWhiteSpace(OneDriveClientSecretBox.Text) ? null : OneDriveClientSecretBox.Text.Trim();
+        string? secret = string.IsNullOrWhiteSpace(OneDriveClientSecretBox.Password) ? null : OneDriveClientSecretBox.Password.Trim();
 
         if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(displayName))
         {

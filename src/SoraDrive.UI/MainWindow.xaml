@@ -81,7 +81,14 @@
                                  Tag="3"
                                  Checked="NavTab_Checked"
                                  Margin="16,0"/>
-                </StackPanel>
+                                    <RadioButton x:Name="PerformanceNav"
+                                  GroupName="MainNav"
+                                  Style="{StaticResource NavLinkRadioStyle}"
+                                  Content="Performance"
+                                  Tag="4"
+                                  Checked="NavTab_Checked"
+                                  Margin="16,0"/>
+</StackPanel>
 
                 <!-- Liquid Glass Action Pills -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -652,7 +659,7 @@
                                                             </StackPanel>
                                                             <StackPanel>
                                                                 <TextBlock Text="Client Secret (optional for PKCE Desktop client)" Style="{StaticResource FieldLabelStyle}"/>
-                                                                <TextBox x:Name="ClientSecretBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                                                <PasswordBox x:Name="ClientSecretBox" Style="{StaticResource GlassPasswordBoxStyle}"/>
                                                             </StackPanel>
                                                             <TextBlock Text="Tip: Google OAuth apps in Testing expire refresh tokens every 7 days. Set Publishing status to In Production (and verify scopes for public distribution) for long-lived sessions."
                                                                        Foreground="{StaticResource SubtleLabelBrush}"
@@ -707,7 +714,7 @@
                                                             </StackPanel>
                                                             <StackPanel>
                                                                 <TextBlock Text="Dropbox App Secret (optional if PKCE enabled)" Style="{StaticResource FieldLabelStyle}"/>
-                                                                <TextBox x:Name="DropboxAppSecretBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                                                <PasswordBox x:Name="DropboxAppSecretBox" Style="{StaticResource GlassPasswordBoxStyle}"/>
                                                             </StackPanel>
                                                         </StackPanel>
                                                     </Border>
@@ -845,7 +852,7 @@
                                                             </StackPanel>
                                                             <StackPanel>
                                                                 <TextBlock Text="Client Secret (optional for public PKCE app)" Style="{StaticResource FieldLabelStyle}"/>
-                                                                <TextBox x:Name="OneDriveClientSecretBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                                                <PasswordBox x:Name="OneDriveClientSecretBox" Style="{StaticResource GlassPasswordBoxStyle}"/>
                                                             </StackPanel>
                                                         </StackPanel>
                                                     </Border>
@@ -1226,7 +1233,167 @@
                         </Grid>
                     </StackPanel>
                 </TabItem>
-            </TabControl>
+                            <!-- TAB 4: Performance Dashboard -->
+                <TabItem Header="Performance">
+                    <StackPanel>
+                        <StackPanel Margin="0,4,0,22">
+                            <TextBlock FontFamily="{StaticResource DisplayFontFamily}"
+                                       FontSize="40" FontWeight="Normal"
+                                       Foreground="{StaticResource PureWhiteBrush}">
+                                <Run Text="Performance "/><Run Text="dashboard." Foreground="{StaticResource MutedSilverBrush}"/>
+                            </TextBlock>
+                            <TextBlock Text="Real-time measured telemetry from the cache, sync engine, and storage intelligence layers."
+                                       Foreground="{StaticResource MutedSilverBrush}" FontSize="13.5" Margin="0,6,0,0"/>
+                        </StackPanel>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.35*"/>
+                                <ColumnDefinition Width="18"/>
+                                <ColumnDefinition Width="0.85*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Left column: Live metrics + Game mode + Storage -->
+                            <Border Grid.Column="0" Style="{StaticResource GlassCardStyle}">
+                                <StackPanel>
+                                    <TextBlock Text="Live Metrics" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,12"/>
+
+                                    <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
+                                            BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Cache Read Speed" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBlock x:Name="PerfCacheReadSpeed" Text="--"
+                                                       FontFamily="{StaticResource DisplayFontFamily}" FontSize="20"
+                                                       Foreground="{StaticResource PureWhiteBrush}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
+                                            BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Cloud Download Speed" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBlock x:Name="PerfCloudDownloadSpeed" Text="--"
+                                                       FontFamily="{StaticResource DisplayFontFamily}" FontSize="20"
+                                                       Foreground="{StaticResource PureWhiteBrush}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
+                                            BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Cloud Upload Speed" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBlock x:Name="PerfCloudUploadSpeed" Text="--"
+                                                       FontFamily="{StaticResource DisplayFontFamily}" FontSize="20"
+                                                       Foreground="{StaticResource PureWhiteBrush}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
+                                            BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Cache Hit Ratio" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBlock x:Name="PerfCacheHitRatio" Text="--"
+                                                       FontFamily="{StaticResource DisplayFontFamily}" FontSize="20"
+                                                       Foreground="{StaticResource PureWhiteBrush}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
+                                            BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                                        <StackPanel>
+                                            <TextBlock Text="Cache Utilization" Style="{StaticResource FieldLabelStyle}"/>
+                                            <TextBlock x:Name="PerfCacheUtilization" Text="--"
+                                                       FontFamily="{StaticResource DisplayFontFamily}" FontSize="20"
+                                                       Foreground="{StaticResource PureWhiteBrush}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
+                                            BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="Active Transfers" Style="{StaticResource FieldLabelStyle}" VerticalAlignment="Center"/>
+                                            <TextBlock x:Name="PerfActiveTransfers" Text="--"
+                                                       FontFamily="{StaticResource DisplayFontFamily}" FontSize="20"
+                                                       Foreground="{StaticResource PureWhiteBrush}" Margin="10,0,0,0"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}"
+                                            BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="Pending Sync Ops" Style="{StaticResource FieldLabelStyle}" VerticalAlignment="Center"/>
+                                            <TextBlock x:Name="PerfPendingSyncOps" Text="--"
+                                                       FontFamily="{StaticResource DisplayFontFamily}" FontSize="20"
+                                                       Foreground="{StaticResource PureWhiteBrush}" Margin="10,0,0,0"/>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Right column: Controls -->
+                            <Border Grid.Column="2" Style="{StaticResource GlassCardStyle}">
+                                <StackPanel>
+                                    <TextBlock Text="Controls" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,12"/>
+
+                                    <TextBlock Text="Workload Profile" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="WorkloadProfileCombo" Style="{StaticResource GlassComboBoxStyle}"
+                                              Margin="0,0,0,14" SelectionChanged="WorkloadProfileCombo_SelectionChanged">
+                                        <ComboBoxItem Content="Balanced" Tag="Balanced"/>
+                                        <ComboBoxItem Content="Performance" Tag="Performance"/>
+                                        <ComboBoxItem Content="Gaming" Tag="Gaming"/>
+                                        <ComboBoxItem Content="Creator" Tag="Creator"/>
+                                        <ComboBoxItem Content="Developer" Tag="Developer"/>
+                                        <ComboBoxItem Content="Offline" Tag="Offline"/>
+                                    </ComboBox>
+
+                                    <CheckBox x:Name="BackgroundSyncCheck" Style="{StaticResource GlassCheckBoxStyle}"
+                                              Content="Pause Background Sync"
+                                              Margin="0,0,0,10" Checked="BackgroundSyncCheck_Changed" Unchecked="BackgroundSyncCheck_Changed"/>
+
+                                    <CheckBox x:Name="OfflineModeCheck" Style="{StaticResource GlassCheckBoxStyle}"
+                                              Content="Offline Mode"
+                                              Margin="0,0,0,14" Checked="OfflineModeCheck_Changed" Unchecked="OfflineModeCheck_Changed"/>
+
+                                    <TextBlock Text="Cache Write Mode" Style="{StaticResource FieldLabelStyle}"/>
+                                    <ComboBox x:Name="CacheWriteModeCombo" Style="{StaticResource GlassComboBoxStyle}"
+                                              Margin="0,0,0,14" SelectionChanged="CacheWriteModeCombo_SelectionChanged">
+                                        <ComboBoxItem Content="WriteBack" Tag="WriteBack"/>
+                                        <ComboBoxItem Content="WriteThrough" Tag="WriteThrough"/>
+                                    </ComboBox>
+
+                                    <Button x:Name="VerifyCacheIntegrityBtn" Style="{StaticResource LiquidGlassButtonStyle}"
+                                            Content="Verify Cache Integrity"
+                                            Margin="0,0,0,10" Click="VerifyCacheIntegrity_Click" HorizontalAlignment="Left"/>
+
+                                    <Button x:Name="ExportTelemetryBtn" Style="{StaticResource SoftGlassButtonStyle}"
+                                            Content="Export Telemetry (CSV / JSON)"
+                                            Margin="0,0,0,14" Click="ExportTelemetry_Click" HorizontalAlignment="Left"/>
+
+                                    <TextBlock Text="Game Mode" Style="{StaticResource SectionTitleStyle}" Margin="0,10,0,10"/>
+
+                                    <Button x:Name="PinGameFolderBtn" Style="{StaticResource LiquidGlassButtonStyle}"
+                                            Content="Pin Game Folder..."
+                                            Margin="0,0,0,10" Click="PinGameFolder_Click" HorizontalAlignment="Left"/>
+
+                                    <Button x:Name="VerifyReadinessBtn" Style="{StaticResource SoftGlassButtonStyle}"
+                                            Content="Verify Launch Readiness"
+                                            Margin="0,0,0,10" Click="VerifyReadiness_Click" HorizontalAlignment="Left"/>
+
+                                    <Button x:Name="HydrateGameBtn" Style="{StaticResource SoftGlassButtonStyle}"
+                                            Content="Hydrate Game"
+                                            Margin="0,0,0,10" Click="HydrateGame_Click" HorizontalAlignment="Left"/>
+
+                                    <Button x:Name="UnpinGameBtn" Style="{StaticResource DangerGlassButtonStyle}"
+                                            Content="Unpin Game"
+                                            Margin="0,0,0,14" Click="UnpinGame_Click" HorizontalAlignment="Left"/>
+
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </StackPanel>
+                </TabItem>
+
+</TabControl>
         </ScrollViewer>
     </Grid>
 </Window>

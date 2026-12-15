@@ -56,6 +56,36 @@ public sealed record ResumableUploadState(
     string SessionUri,
     long CommittedBytes);
 
+/// <summary>
+/// Optional extension for providers that support server-side object-generation
+/// preconditions (currently Google Cloud Storage). Kept as a separate interface
+/// extending <see cref="ICloudProvider"/> so existing providers and mocks need
+/// zero changes: callers feature-test with <c>is IGenerationAwareCloudProvider</c>.
+/// </summary>
+public interface IGenerationAwareCloudProvider : ICloudProvider
+{
+    /// <summary>
+    /// Reads a byte range pinned to <paramref name="expectedGeneration"/> so a
+    /// concurrent overwrite can never mix bytes from different object generations.
+    /// A null <paramref name="expectedGeneration"/> reads the current generation.
+    /// </summary>
+    Task<byte[]> ReadRangeFromGenerationAsync(string fileId, long offset, int length, string? expectedGeneration, CancellationToken ct = default);
+
+    /// <summary>
+    /// Updates an existing object only if its current generation still equals
+    /// <paramref name="expectedGeneration"/>, throwing
+    /// <see cref="CloudPreconditionFailedException"/> (HTTP 412) otherwise.
+    /// </summary>
+    Task<CloudItem> UpdateWithGenerationAsync(string fileId, string fileName, Stream content, long totalLength, string? expectedGeneration, IReadOnlyDictionary<string, string>? appProperties = null, IProgress<long>? progress = null, CancellationToken ct = default);
+
+    /// <summary>
+    /// Deletes an object only if its current generation still equals
+    /// <paramref name="expectedGeneration"/>, throwing
+    /// <see cref="CloudPreconditionFailedException"/> (HTTP 412) otherwise.
+    /// </summary>
+    Task DeleteWithGenerationAsync(string fileId, string? expectedGeneration, CancellationToken ct = default);
+}
+
 public interface IResumableCloudProvider : ICloudProvider
 {
     Task<CloudItem> UploadResumableAsync(

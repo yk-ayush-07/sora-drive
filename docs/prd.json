@@ -1,0 +1,79 @@
+{
+  "project": "Sora Drive",
+  "phase": 2,
+  "stories": [
+    {
+      "id": 1,
+      "name": "Foundation Data Models, Crash-Safe WAL Journal, Telemetry & Config Extensions",
+      "status": "completed",
+      "depends_on": [],
+      "passes": true
+    },
+    {
+      "id": 2,
+      "name": "Core Cache & Chunking",
+      "status": "completed",
+      "depends_on": [1],
+      "passes": true
+    },
+    {
+      "id": 3,
+      "name": "Write-back / Write-through & Read-Ahead Engine",
+      "status": "completed",
+      "depends_on": [1, 2],
+      "passes": true
+    },
+    {
+      "id": 4,
+      "name": "Background Sync & Network Pool",
+      "status": "completed",
+      "depends_on": [1, 2, 3],
+      "passes": true
+    },
+    {
+      "id": 5,
+      "name": "CFAPI / Filesystem Integration",
+      "status": "completed",
+      "depends_on": [1, 2, 3],
+      "passes": true
+    },
+    {
+      "id": 6,
+      "name": "Storage Intelligence Engine & Gaming Mode",
+      "status": "completed",
+      "depends_on": [2, 3, 5],
+      "passes": true
+    },
+    {
+      "id": 7,
+      "name": "Security & Encryption-at-Rest / Reliability",
+      "status": "completed",
+      "depends_on": [1, 2],
+      "passes": true
+    },
+    {
+      "id": 8,
+      "name": "Performance Dashboard",
+      "status": "completed",
+      "depends_on": [2, 3, 4, 6],
+      "passes": true
+    },
+    {
+      "id": 9,
+      "name": "Benchmarks & Verification",
+      "status": "completed",
+      "depends_on": [1, 2, 3, 4, 5, 6, 7, 8],
+      "passes": true
+    }
+  ],
+  "baseline_tests": 69,
+  "story1_new_tests": 27,
+  "story2_new_tests": 20,
+  "story3_new_tests": 24,
+  "story4_new_tests": 38,
+  "story5_new_tests": 5,
+  "story6_new_tests": 29,
+  "story7_new_tests": 17,
+  "total_tests": 239,
+  "last_updated": "2026-12-11"
+}

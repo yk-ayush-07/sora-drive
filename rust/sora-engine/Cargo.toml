@@ -1,0 +1,62 @@
+[package]
+name = "sora-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Sora Drive native engine (Cloud Files, cache, journal, crypto, sync)"
+
+[lib]
+name = "sora_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sora-engine"
+path = "src/main.rs"
+
+[[bench]]
+name = "storage_bench"
+harness = false
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_CorrelationVector",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aes-gcm = "0.10"
+sha2 = "0.10"
+crc32fast = "1"
+parking_lot = "0.12"
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
+# GCS is spoken via the JSON API v1 + resumable protocol over reqwest (see
+# cloud_storage); google-cloud-storage's gRPC transport cannot express
+# `ifGenerationMatch` preconditions / 308 resumable offsets, so it is not used.
+google-cloud-auth = "0.23"
+http = "1"
+async-trait = "0.1"
+md-5 = "0.10"
+dashmap = "6"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"

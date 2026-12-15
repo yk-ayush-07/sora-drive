@@ -1,13 +1,18 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using SoraDrive.Cache;
+using SoraDrive.CloudProviders;
 using SoraDrive.CloudProviders.Dropbox;
+using SoraDrive.CloudProviders.Gcs;
 using SoraDrive.CloudProviders.GoogleDrive;
 using SoraDrive.CloudProviders.OneDrive;
 using SoraDrive.CloudProviders.S3;
 using SoraDrive.CloudProviders.Sftp;
+using SoraDrive.Core;
 using SoraDrive.Core.Configuration;
 using SoraDrive.Core.Interfaces;
 using SoraDrive.Core.Models;
+using SoraDrive.Core.Services;
 using SoraDrive.Crypto;
 
 namespace SoraDrive.SyncEngine;
@@ -30,9 +35,23 @@ public sealed class SoraSyncOrchestrator : IDisposable
     private readonly MetadataIndexStore _metadataIndex;
     private readonly string _uploadsPath;
 
-    private DiskLruCacheManager? _cache;
+    private ICacheManager? _cache;
+    private byte[]? _cacheKey;
     private VirtualReadPipeline? _readPipeline;
     private UploadQueueManager? _uploadQueue;
+
+    private StorageMetricsCollector? _metrics;
+    private PrefetchScheduler? _prefetchScheduler;
+    private WriteCacheEngine? _writeEngine;
+    private CrashSafeWriteAheadJournal<WriteJournalRecord>? _writeJournal;
+    private AdaptiveChunkEngine? _chunkEngine;
+
+    // Story 6: storage intelligence engine & gaming performance mode.
+    private StorageIntelligenceEngine? _intelligence;
+    private GamingModeManager? _gamingMode;
+
+    // Rust migration Phase 4: opt-in sora-engine.exe sidecar (null unless UseRustEngine).
+    private RustEngineProcessManager? _rustEngine;
 
     private readonly ConcurrentDictionary<string, ICloudProvider> _providers = new();
     private readonly ConcurrentDictionary<string, CloudFilterSyncProvider> _mounts = new();
@@ -57,7 +76,31 @@ public sealed class SoraSyncOrchestrator : IDisposable
     private string? _lastError;
     private bool _isPaused;
 
+    // Story 4: central network pool, health monitor, bandwidth limiter
+    private readonly HttpConnectionPool _httpPool = HttpConnectionPool.Shared;
+    private readonly NetworkHealthMonitor _networkHealth = NetworkHealthMonitor.Shared;
+    private readonly BandwidthLimiter _bandwidthLimiter = new();
+    private int _backgroundSyncPaused;
+    private int _offlineMode;
+    private int _activeTransfers;
+
     public SoraDriveConfig CurrentConfig { get; private set; } = new();
+
+    // Story 6: intelligence & gaming mode accessors.
+    public StorageIntelligenceEngine Intelligence => _intelligence
+        ?? throw new InvalidOperationException("StorageIntelligenceEngine is not initialized. Call InitializeAsync first.");
+    public GamingModeManager GamingMode => _gamingMode
+        ?? throw new InvalidOperationException("GamingModeManager is not initialized. Call InitializeAsync first.");
+
+    /// <summary>Rust sidecar manager when the opt-in Rust engine is connected; otherwise null.</summary>
+    public RustEngineProcessManager? RustEngine => _rustEngine;
+
+    /// <summary>Typed Rust IPC client when the sidecar is connected; otherwise null.</summary>
+    public RustEngineIpcClient? RustEngineClient => _rustEngine?.Client;
+
+    /// <summary>True while an opt-in Rust sidecar is running and answering Ping.</summary>
+    public bool IsRustEngineConnected => _rustEngine is { IsRunning: true };
+
     public bool IsVaultUnlocked => _unlockedMasterKey is not null;
     public bool HasMasterKey => _keyManager.HasMasterKey;
     public string GetAccountSyncState(string accountId)
@@ -90,6 +133,9 @@ public sealed class SoraSyncOrchestrator : IDisposable
                          ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoraDrive");
         _metadataIndex = new MetadataIndexStore(Path.Combine(dataDir, "index.json"));
         _uploadsPath = Path.Combine(dataDir, "uploads.json");
+
+        // Story 4: initialize bandwidth limits from config (0 = unlimited).
+        _bandwidthLimiter.UpdateRates(CurrentConfig.MaxUploadBandwidthKbps, CurrentConfig.MaxDownloadBandwidthKbps);
     }
 
     public void PreloadConfigSnapshot()
@@ -110,8 +156,52 @@ public sealed class SoraSyncOrchestrator : IDisposable
         CurrentConfig = await _configStore.LoadAsync(ct);
         _isPaused = CurrentConfig.IsSyncPaused;
 
-        _cache = new DiskLruCacheManager(maxCacheBytes: CurrentConfig.MaxCacheBytes);
-        _readPipeline = new VirtualReadPipeline(_cache, _crypto, CurrentConfig.ReadAheadBytes);
+        _metrics = new StorageMetricsCollector();
+
+        // Story 7: when cache encryption-at-rest is enabled, resolve a local DPAPI-sealed
+        // 256-bit cache key and pass it into the HybridCacheManager so all L2 blocks are
+        // encrypted at rest with AES-256-GCM. Falls back cleanly (plaintext) when no key
+        // is available or encryption is disabled.
+        if (CurrentConfig.EncryptCacheAtRest && _cacheKey is null)
+        {
+            var keyProvider = new LocalCacheKeyProvider();
+            _cacheKey = keyProvider.GetOrCreateCacheKey();
+        }
+
+        _cache = new HybridCacheManager(
+            CurrentConfig,
+            metrics: _metrics,
+            encryptionKey: _cacheKey,
+            encryptAtRest: CurrentConfig.EncryptCacheAtRest);
+        _chunkEngine = new AdaptiveChunkEngine();
+        _readPipeline = new VirtualReadPipeline(_cache, _crypto, CurrentConfig.ReadAheadBytes, _metrics, _chunkEngine);
+
+        // Prioritized prefetch scheduler: resolves providers per account, bounded concurrency
+        // tuned to the configured workload profile.
+        _prefetchScheduler = new PrefetchScheduler(
+            accountId => _providers.TryGetValue(accountId, out var p) ? p : null,
+            _readPipeline,
+            GetConcurrencyForProfile(CurrentConfig.WorkloadProfile));
+        _readPipeline.PrefetchScheduler = _prefetchScheduler;
+
+        // Write-back / write-through engine with crash-safe WAL journal.
+        string dataDir = Path.GetDirectoryName(_configStore.ConfigFilePath)
+                         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoraDrive");
+        string journalPath = Path.Combine(dataDir, "write-journal.wal");
+        _writeJournal = new CrashSafeWriteAheadJournal<WriteJournalRecord>(
+            journalPath,
+            DeserializeWriteJournalRecord,
+            SerializeWriteJournalRecord);
+        _writeEngine = new WriteCacheEngine(
+            accountId => _providers.TryGetValue(accountId, out var p) ? p : null,
+            _cache,
+            _writeJournal,
+            _metrics,
+            CurrentConfig.WriteMode);
+
+        // Recover any un-acked writes from a previous crash.
+        _ = _writeEngine.RecoverPendingWritesAsync(ct);
+
         var uploadQueue = new UploadQueueManager(_crypto, _uploadsPath);
         _uploadQueue = uploadQueue;
         uploadQueue.TaskUpdated += task =>
@@ -125,8 +215,48 @@ public sealed class SoraSyncOrchestrator : IDisposable
         };
         uploadQueue.UploadCompleted += OnUploadCompleted;
 
+        // Story 4: wire network health into metrics and bind the upload queue to
+        // bandwidth limiter, health monitor, and metrics collector.
+        _networkHealth.BindMetrics(_metrics);
+        uploadQueue.WireDependencies(_bandwidthLimiter, _networkHealth, _metrics);
+
         await _uploadQueue.LoadPendingAsync(ct);
         await _metadataIndex.LoadAsync(ct);
+
+        // Story 6: instantiate the Storage Intelligence Engine and Gaming Mode Manager.
+        _intelligence = new StorageIntelligenceEngine(
+            _bandwidthLimiter,
+            _metrics,
+            _chunkEngine,
+            _uploadQueue,
+            CurrentConfig,
+            configChanged: config =>
+            {
+                CurrentConfig = config;
+                _ = _configStore.SaveAsync(config, ct);
+            });
+
+        _gamingMode = new GamingModeManager(
+            _intelligence,
+            _placeholderManager,
+            _cache as HybridCacheManager,
+            _metrics,
+            _configStore,
+            pauseBackgroundSync: PauseBackgroundSync,
+            resumeBackgroundSync: ResumeBackgroundSync,
+            enterOfflineMode: EnterOfflineMode,
+            exitOfflineMode: ExitOfflineMode,
+            isBackgroundSyncPaused: () => IsBackgroundSyncPaused,
+            isOfflineMode: () => IsOfflineMode,
+            pollInterval: TimeSpan.FromSeconds(2));
+
+        if (CurrentConfig.EnableAutoGameDetection)
+            _ = _gamingMode.StartWatcherAsync(ct);
+
+        // Rust migration Phase 4 (opt-in): start the sora-engine sidecar only when
+        // UseRustEngine is set and the executable is found. Any failure falls back
+        // seamlessly to the in-process .NET engine above — never fails initialization.
+        _ = await TryInitializeRustEngineAsync(ct);
 
         _unlockedMasterKey ??= _keyManager.TryUnlockWithDpapi();
         RecalculateLocalStats();
@@ -226,7 +356,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
             _placeholderManager,
             () => _unlockedMasterKey,
             () => _isPaused,
-            folderId => _metadataIndex.TryGetCachedFolderListing(account.AccountId, folderId));
+            folderId => _metadataIndex.TryGetCachedFolderListing(account.AccountId, folderId),
+            _metrics);
 
         syncProvider.FileAccessed += path =>
         {
@@ -331,6 +462,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
         }
     }
 
+    private readonly ConcurrentDictionary<string, int> _deltaFailureCount = new();
+
     private async Task DeltaSyncLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -338,7 +471,14 @@ public sealed class SoraSyncOrchestrator : IDisposable
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(45), ct);
-                if (_isPaused) continue;
+
+                // Automatic pause in Offline / Gaming mode: skip delta polling while
+                // background sync is paused or the connection is offline.
+                if (_isPaused || IsBackgroundSyncPaused || IsOfflineMode)
+                {
+                    _deltaFailureCount.Clear();
+                    continue;
+                }
 
                 bool configDirty = false;
                 foreach (var account in CurrentConfig.Accounts.ToList())
@@ -349,24 +489,50 @@ public sealed class SoraSyncOrchestrator : IDisposable
                     try
                     {
                         _accountStates[account.AccountId] = "Syncing...";
+
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
                         var batch = await provider.GetDeltaChangesAsync(account.DeltaCursor, ct);
-                        if (batch is null)
+                        sw.Stop();
+                        double rttMs = sw.Elapsed.TotalMilliseconds;
+
+                        bool success = batch is not null;
+                        bool is429 = false;
+                        bool isTimeout = false;
+
+                        if (!success)
                         {
-                            _accountStates[account.AccountId] = "Synced";
-                            continue;
+                            // Treat a null batch as a successful no-op (still record healthy RTT).
+                            success = true;
                         }
 
-                        if (batch.Changes.Count > 0)
+                        _networkHealth.RecordRequest(rttMs, success, is429, isTimeout);
+                        Interlocked.Increment(ref _activeTransfers);
+                        try
                         {
-                            ApplyDeltaChanges(account, mountPath, provider, batch.Changes);
-                            ScheduleQuotaRefresh(account.AccountId, provider, ct);
-                        }
+                            if (batch is not null)
+                            {
+                                if (batch.Changes.Count > 0)
+                                {
+                                    ApplyDeltaChanges(account, mountPath, provider, batch.Changes);
+                                    ScheduleQuotaRefresh(account.AccountId, provider, ct);
+                                }
 
-                        _accountStates[account.AccountId] = "Synced";
-                        if (!string.Equals(account.DeltaCursor, batch.NewCursor, StringComparison.Ordinal))
+                                _accountStates[account.AccountId] = "Synced";
+                                _deltaFailureCount.TryRemove(account.AccountId, out _);
+                                if (!string.Equals(account.DeltaCursor, batch.NewCursor, StringComparison.Ordinal))
+                                {
+                                    account.DeltaCursor = batch.NewCursor;
+                                    configDirty = true;
+                                }
+                            }
+                            else
+                            {
+                                _accountStates[account.AccountId] = "Synced";
+                            }
+                        }
+                        finally
                         {
-                            account.DeltaCursor = batch.NewCursor;
-                            configDirty = true;
+                            Interlocked.Decrement(ref _activeTransfers);
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -379,10 +545,22 @@ public sealed class SoraSyncOrchestrator : IDisposable
                         _lastError = $"{account.DisplayName}: {ex.Message}";
                         LogActivity($"{account.DisplayName}: Re-sign in needed");
                         StatusChanged?.Invoke();
+                        Interlocked.Decrement(ref _activeTransfers);
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // Keep per-account delta polling resilient across transient network drops
+                        // Record failure and apply exponential backoff with jitter.
+                        int failures = _deltaFailureCount.AddOrUpdate(account.AccountId, 1, (_, c) => c + 1);
+                        _networkHealth.RecordTimeout(0);
+                        _accountStates[account.AccountId] = "Degraded";
+                        _lastError = $"{account.DisplayName}: delta sync error - {ex.Message}";
+                        LogActivity($"{account.DisplayName}: delta sync error - {ex.Message}");
+                        StatusChanged?.Invoke();
+
+                        // Exponential backoff with jitter before the next account/poll.
+                        double baseSeconds = Math.Pow(2, Math.Min(failures, 6));
+                        int jitterMs = Random.Shared.Next(100, 450);
+                        await Task.Delay(TimeSpan.FromSeconds(baseSeconds) + TimeSpan.FromMilliseconds(jitterMs), ct);
                     }
                 }
 
@@ -609,6 +787,15 @@ public sealed class SoraSyncOrchestrator : IDisposable
                     account.S3AccessKeyId,
                     tokenStore: _tokenStore)
                 : throw new InvalidOperationException("S3 Endpoint, Bucket, and Access Key ID must be configured."),
+            "gcs" => !string.IsNullOrWhiteSpace(account.GcsBucket)
+                ? new GoogleCloudStorageProvider(
+                    account.AccountId,
+                    account.DisplayName,
+                    account.GcsBucket,
+                    account.GcsPrefix,
+                    account.GcsCredentialsPath,
+                    tokenStore: _tokenStore)
+                : throw new InvalidOperationException("GCS bucket must be configured."),
             "sftp" => !string.IsNullOrWhiteSpace(account.SftpHost) && !string.IsNullOrWhiteSpace(account.SftpUsername)
                 ? new SftpProvider(
                     account.AccountId,
@@ -1106,7 +1293,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
                         FileId = uploaded.Id,
                         IsEncrypted = uploaded.IsEncrypted || task.Encrypt,
                         PlaintextSize = uploaded.PlaintextSize ?? task.TotalBytes,
-                        FileSaltBase64 = uploaded.EncryptionSaltBase64
+                        FileSaltBase64 = uploaded.EncryptionSaltBase64,
+                        Generation = uploaded.Generation
                     };
 
                     var attrs = File.GetAttributes(task.LocalFilePath);
@@ -1161,6 +1349,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
         }
         finally
         {
+            if (_metrics is not null && task.TotalBytes > 0)
+                _metrics.RecordCloudUpload(task.TotalBytes);
             RecalculateLocalStats();
             ScheduleQuotaRefresh(task.AccountId, null, _runCts?.Token ?? CancellationToken.None);
             string note = reclaimedSpace
@@ -1226,8 +1416,36 @@ public sealed class SoraSyncOrchestrator : IDisposable
             {
                 foreach (var fi in dir.EnumerateFiles())
                 {
-                    count++;
-                    totalVirtualBytes += fi.Length;
+                    try
+                    {
+                        count++;
+                        totalVirtualBytes += fi.Length;
+                    }
+                    catch (IOException) when ((fi.Attributes & FileAttributes.Offline) != 0)
+                    {
+                        // Skip unhydrated Cloud Filter placeholders (ERROR_INVALID_NAME 0x8007007B)
+                        continue;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // Skip files we can't access (system protected or locked)
+                        continue;
+                    }
+                    catch (Exception) when (fi.Exists == false)
+                    {
+                        // Skip files that vanished during enumeration (race condition or CFAPI placeholder)
+                        continue;
+                    }
+                    catch (Exception) when ((fi.Attributes & FileAttributes.Offline) != 0)
+                    {
+                        // Skip files that are CFAPI offline placeholders (may throw on length read)
+                        continue;
+                    }
+                    catch (Exception)
+                    {
+                        // Skip any other file access errors during enumeration
+                        continue;
+                    }
                 }
 
                 bool isSyncRootParent = string.Equals(
@@ -1237,14 +1455,42 @@ public sealed class SoraSyncOrchestrator : IDisposable
 
                 foreach (var sub in dir.EnumerateDirectories())
                 {
-                    // Always descend into top-level mount folders (e.g. "Google Drive"); deeper, skip unpopulated offline placeholders.
-                    if (isSyncRootParent || (sub.Attributes & FileAttributes.Offline) == 0)
-                        pendingDirs.Push(sub);
+                    try
+                    {
+                        // Always descend into top-level mount folders (e.g. "Google Drive"); deeper, skip unpopulated offline placeholders.
+                        if (isSyncRootParent || (sub.Attributes & FileAttributes.Offline) == 0)
+                            pendingDirs.Push(sub);
+                    }
+                    catch (IOException) when ((sub.Attributes & FileAttributes.Offline) != 0)
+                    {
+                        // Skip unhydrated Cloud Filter placeholder directories (ERROR_INVALID_NAME 0x8007007B)
+                        continue;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // Skip directories we can't access
+                        continue;
+                    }
+                    catch (Exception)
+                    {
+                        // Skip any other directory enumeration errors
+                        continue;
+                    }
                 }
             }
-            catch
+            catch (IOException) when ((dir.Attributes & FileAttributes.Offline) != 0)
             {
-                // Ignore transient or offline cloud placeholder enumeration errors
+                // Skip unhydrated Cloud Filter placeholder directories entirely
+                continue;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Skip directories we can't access (could be system protected)
+                continue;
+            }
+            catch (Exception)
+            {
+                // Ignore transient or inaccessible cloud placeholder enumeration errors
             }
         }
 
@@ -1509,6 +1755,39 @@ public sealed class SoraSyncOrchestrator : IDisposable
         await RegisterAndMountNewAccountAsync(account, ct);
     }
 
+    public async Task AddGcsAccountAsync(
+        string displayName,
+        string bucketName,
+        string? prefix,
+        string? projectId,
+        string? credentialsPath,
+        bool encryptByDefault,
+        bool encryptFolderNames = false,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(bucketName))
+            throw new ArgumentException("GCS bucket name is required.", nameof(bucketName));
+
+        string accountId = Guid.NewGuid().ToString("N")[..12];
+        // Store credentials path - projectId is informational (not used for auth)
+        // Credentials path will be used by GoogleCloudStorageProvider constructor
+        var account = new CloudAccountConfig
+        {
+            AccountId = accountId,
+            ProviderId = "gcs",
+            DisplayName = displayName,
+            GcsBucket = bucketName.Trim(),
+            GcsPrefix = prefix?.Trim().TrimEnd('/') ?? string.Empty,
+            GcsProjectId = string.IsNullOrWhiteSpace(projectId) ? null : projectId.Trim(),
+            GcsCredentialsPath = string.IsNullOrWhiteSpace(credentialsPath) ? null : credentialsPath.Trim(),
+            SyncRootSubfolder = GetUniqueSubfolderName(displayName),
+            EncryptUploadsByDefault = encryptByDefault,
+            EncryptFolderNames = encryptFolderNames
+        };
+
+        await RegisterAndMountNewAccountAsync(account, ct);
+    }
+
     private async Task RegisterAndMountNewAccountAsync(CloudAccountConfig account, CancellationToken ct)
     {
         CurrentConfig.Accounts.Add(account);
@@ -1576,6 +1855,250 @@ public sealed class SoraSyncOrchestrator : IDisposable
             {
                 // Skip offline or inaccessible directories
             }
+        }
+    }
+
+    // Story 6: safe pin / hydrate / dehydrate helpers exposed for Gaming Mode / Folder Pinning.
+    // Folder variants walk only populated folders (never unpopulated Offline placeholders)
+    // so they never trigger unwanted hydration of cloud-only data.
+
+    public Task PinFileAsync(string localPath, CancellationToken ct = default)
+        => _placeholderManager.HydrateFileAsync(localPath, ct);
+
+    public Task UnpinFileAsync(string localPath, CancellationToken ct = default)
+        => _placeholderManager.UnpinFileAsync(localPath, ct);
+
+    public Task DehydrateFileAsync(string localPath, CancellationToken ct = default)
+        => Task.Run(() =>
+        {
+            _placeholderManager.DehydratePlaceholder(localPath);
+        }, ct);
+
+    public async Task PinFolderAsync(string localPath, CancellationToken ct = default)
+    {
+        if (File.Exists(localPath))
+        {
+            await _placeholderManager.HydrateFileAsync(localPath, ct);
+            return;
+        }
+        if (!Directory.Exists(localPath)) return;
+
+        foreach (string dir in _placeholderManager.WalkPopulatedFoldersSafe(localPath))
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach (string file in Directory.EnumerateFiles(dir))
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await _placeholderManager.HydrateFileAsync(file, ct);
+                }
+                catch
+                {
+                    // Skip non-placeholder or locked files.
+                }
+            }
+        }
+    }
+
+    public async Task UnpinFolderAsync(string localPath, CancellationToken ct = default)
+    {
+        if (File.Exists(localPath))
+        {
+            await _placeholderManager.UnpinFileAsync(localPath, ct);
+            return;
+        }
+        if (!Directory.Exists(localPath)) return;
+
+        foreach (string dir in _placeholderManager.WalkPopulatedFoldersSafe(localPath))
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach (string file in Directory.EnumerateFiles(dir))
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await _placeholderManager.UnpinFileAsync(file, ct);
+                }
+                catch
+                {
+                    // Skip non-placeholder or locked files.
+                }
+            }
+        }
+    }
+
+    public Task DehydrateFolderAsync(string localPath, CancellationToken ct = default)
+    {
+        if (File.Exists(localPath))
+        {
+            _placeholderManager.DehydratePlaceholder(localPath);
+            return Task.CompletedTask;
+        }
+        if (!Directory.Exists(localPath)) return Task.CompletedTask;
+
+        foreach (string dir in _placeholderManager.WalkPopulatedFoldersSafe(localPath))
+        {
+            ct.ThrowIfCancellationRequested();
+            foreach (string file in Directory.EnumerateFiles(dir))
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    _placeholderManager.DehydratePlaceholder(file);
+                }
+                catch
+                {
+                    // Skip non-placeholder or locked files.
+                }
+            }
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task<(bool Exists, bool IsPlaceholder, bool IsPinned, bool IsFullyHydrated, long FileSize, long OnDiskSize)>
+        GetHydrationStatusAsync(string localPath, CancellationToken ct = default)
+        => Task.Run(() => _placeholderManager.GetHydrationStatus(localPath), ct);
+
+    // ------------------------------------------------------------------
+    // Rust engine sidecar (Phase 4, opt-in — zero regression when disabled/absent)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Starts the Rust <c>sora-engine.exe</c> sidecar when
+    /// <see cref="SoraDriveConfig.UseRustEngine"/> is true and the executable is found.
+    /// Returns false (and keeps the .NET engine) when disabled, absent, or unhealthy.
+    /// Never throws.
+    /// </summary>
+    public async Task<bool> TryInitializeRustEngineAsync(CancellationToken ct = default)
+    {
+        if (!CurrentConfig.UseRustEngine)
+            return false;
+        if (_rustEngine is { IsRunning: true })
+            return true;
+
+        string? exe = RustEngineProcessManager.FindEngineExecutable();
+        if (exe is null)
+        {
+            LogActivity("Rust engine requested but sora-engine.exe was not found; using .NET engine");
+            return false;
+        }
+
+        try
+        {
+            _rustEngine ??= new RustEngineProcessManager(new RustEngineProcessManagerOptions { ExecutablePath = exe });
+            await _rustEngine.StartAsync(ct);
+            LogActivity($"Rust engine connected (pid {_rustEngine.ProcessId})");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogActivity($"Rust engine failed to start ({ex.Message}); using .NET engine");
+            try { _rustEngine?.Dispose(); } catch { /* best effort */ }
+            _rustEngine = null;
+            return false;
+        }
+    }
+
+    /// <summary>Cleanly shuts down the Rust sidecar, if one is running. Never throws.</summary>
+    public async Task ShutdownRustEngineAsync(CancellationToken ct = default)
+    {
+        var rust = _rustEngine;
+        _rustEngine = null;
+        if (rust is null)
+            return;
+        try { await rust.ShutdownAsync(ct); }
+        catch { /* best effort during shutdown */ }
+        finally { rust.Dispose(); }
+    }
+
+    /// <summary>Best-effort mirror of a call to the Rust sidecar; swallowed when not connected.</summary>
+    private async Task TryMirrorRustAsync(Func<RustEngineIpcClient, Task> action, CancellationToken ct = default)
+    {
+        var client = RustEngineClient;
+        if (client is null || !IsRustEngineConnected)
+            return;
+        try { await action(client); }
+        catch (Exception ex) { LogActivity($"Rust engine mirror failed ({ex.Message}); .NET engine unaffected"); }
+    }
+
+    private void TryMirrorRustFireAndForget(Func<RustEngineIpcClient, Task> action)
+        => _ = TryMirrorRustAsync(action);
+
+    // ------------------------------------------------------------------
+    // Story 6: Storage Intelligence Engine & Gaming Mode passthroughs
+    // ------------------------------------------------------------------
+
+    /// <summary>Applies a workload profile via the Storage Intelligence Engine (mirrored to Rust when connected).</summary>
+    public async Task SetWorkloadProfileAsync(WorkloadProfile profile, CancellationToken ct = default)
+    {
+        await _intelligence!.ApplyProfileAsync(profile, ct);
+        await TryMirrorRustAsync(client => client.SetWorkloadProfileAsync(profile, ct), ct);
+    }
+
+    /// <summary>Persists the cache write mode (WriteBack / WriteThrough) to config.</summary>
+    public Task SetWriteModeAsync(CacheWriteMode mode, CancellationToken ct = default)
+    {
+        CurrentConfig = CurrentConfig with { WriteMode = mode };
+        return _configStore.SaveAsync(CurrentConfig, ct);
+    }
+
+    /// <summary>Pins a game for Gaming Performance Mode (mirrored to Rust when connected).</summary>
+    public async Task PinGameAsync(string folderPath, string gameName, CancellationToken ct = default)
+    {
+        await _gamingMode!.PinGameAsync(folderPath, gameName, ct);
+        await TryMirrorRustAsync(client => client.PinGameAsync(folderPath, gameName, ct), ct);
+    }
+
+    /// <summary>Unpins a previously pinned game (mirrored to Rust when connected).</summary>
+    public async Task UnpinGameAsync(string folderPath, CancellationToken ct = default)
+    {
+        await _gamingMode!.UnpinGameAsync(folderPath, ct);
+        await TryMirrorRustAsync(client => client.UnpinGameAsync(folderPath, ct), ct);
+    }
+
+    /// <summary>Verifies game launch readiness (hydration + integrity + disk space).</summary>
+    public Task<GameReadinessReport> VerifyGameReadinessAsync(string folderPath, string gameName, CancellationToken ct = default)
+        => _gamingMode!.VerifyGameReadinessAsync(folderPath, gameName, ct);
+
+    /// <summary>Hydrates and warms game assets, reporting progress.</summary>
+    public Task HydrateGameAsync(string folderPath, IProgress<GameReadinessReport>? progress = null, CancellationToken ct = default)
+        => _gamingMode!.HydrateGameAsync(folderPath, progress, ct);
+
+    /// <summary>
+    /// Returns a genuine performance snapshot reflecting the active profile, detected
+    /// workload, cache/storage metrics, and gaming state.
+    /// </summary>
+    public PerformanceSnapshot GetPerformanceSnapshot()
+    {
+        var cacheStats = _cache?.GetStats() ?? new CacheStats(
+            0, CurrentConfig.MaxCacheBytes, 0, 0, 0, 0);
+        long availableDisk = GetAvailableFreeSpace(CurrentConfig.SyncRootPath);
+
+        return _metrics!.Snapshot(
+            activeProfile: _intelligence?.ActiveProfile ?? CurrentConfig.WorkloadProfile,
+            detectedWorkload: _intelligence?.DetectedWorkload ?? WorkloadType.General,
+            backgroundSyncStatus: _uploadQueue?.StatusBackground ?? "Idle",
+            gamingModeActive: _gamingMode?.IsGamingModeActive ?? false,
+            activeGameProcess: _gamingMode?.ActiveGameProcess,
+            cacheUsedBytes: cacheStats.TotalCacheBytes,
+            cacheCapacityBytes: CurrentConfig.MaxCacheBytes,
+            availableLocalDiskBytes: availableDisk,
+            cachedFileCount: cacheStats.CachedChunkCount,
+            pinnedFolderCount: _gamingMode?.PinnedGames.Count ?? 0);
+    }
+
+    private static long GetAvailableFreeSpace(string path)
+    {
+        try
+        {
+            string? root = Path.GetPathRoot(path);
+            if (string.IsNullOrEmpty(root)) return long.MaxValue;
+            return new DriveInfo(root!).AvailableFreeSpace;
+        }
+        catch
+        {
+            return long.MaxValue;
         }
     }
 
@@ -1678,6 +2201,16 @@ public sealed class SoraSyncOrchestrator : IDisposable
         }
     }
 
+    /// <summary>Verifies integrity of all cached blocks, purging any that fail authentication.</summary>
+    public Task<ContentAddressedBlockStore.CacheIntegrityReport> VerifyCacheIntegrityAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var report = _cache is HybridCacheManager hcm
+            ? hcm.VerifyAllBlocks()
+            : new ContentAddressedBlockStore.CacheIntegrityReport();
+        return Task.FromResult(report);
+    }
+
     public async Task SetPausedAsync(bool paused)
     {
         _isPaused = paused;
@@ -1686,15 +2219,70 @@ public sealed class SoraSyncOrchestrator : IDisposable
         StatusChanged?.Invoke();
     }
 
+    /// <summary>Pause background sync. Foreground user uploads continue.</summary>
+    public void PauseBackgroundSync()
+    {
+        Interlocked.Exchange(ref _backgroundSyncPaused, 1);
+        if (_uploadQueue is not null) _uploadQueue.PauseBackgroundSync();
+        TryMirrorRustFireAndForget(client => client.PauseBackgroundSyncAsync());
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>Resume background sync.</summary>
+    public void ResumeBackgroundSync()
+    {
+        Interlocked.Exchange(ref _backgroundSyncPaused, 0);
+        if (_uploadQueue is not null) _uploadQueue.ResumeBackgroundSync();
+        TryMirrorRustFireAndForget(client => client.ResumeBackgroundSyncAsync());
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>True when background sync is paused.</summary>
+    public bool IsBackgroundSyncPaused =>
+        Volatile.Read(ref _backgroundSyncPaused) == 1 || (_uploadQueue?.IsBackgroundSyncPaused ?? false);
+
+    /// <summary>Enter offline mode: pending ops are queued safely, not failed/discarded.</summary>
+    public void EnterOfflineMode()
+    {
+        Interlocked.Exchange(ref _offlineMode, 1);
+        _networkHealth.MarkOffline();
+        if (_uploadQueue is not null) _uploadQueue.EnterOfflineMode();
+        TryMirrorRustFireAndForget(client => client.EnterOfflineModeAsync());
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>Exit offline mode: queued ops resume automatically.</summary>
+    public void ExitOfflineMode()
+    {
+        Interlocked.Exchange(ref _offlineMode, 0);
+        if (_uploadQueue is not null) _uploadQueue.ExitOfflineMode();
+        TryMirrorRustFireAndForget(client => client.ExitOfflineModeAsync());
+        StatusChanged?.Invoke();
+    }
+
+    /// <summary>True when in offline mode.</summary>
+    public bool IsOfflineMode =>
+        Volatile.Read(ref _offlineMode) == 1 || (_uploadQueue?.IsOfflineMode ?? false);
+
     public async Task UpdateMaxCacheBytesAsync(long maxCacheBytes)
     {
         CurrentConfig = CurrentConfig with { MaxCacheBytes = maxCacheBytes };
         await _configStore.SaveAsync(CurrentConfig);
         if (_cache is not null)
         {
-            _cache.Dispose();
-            _cache = new DiskLruCacheManager(maxCacheBytes: maxCacheBytes);
-            _readPipeline = new VirtualReadPipeline(_cache, _crypto, CurrentConfig.ReadAheadBytes);
+            (_cache as IDisposable)?.Dispose();
+            _cache = new HybridCacheManager(
+                CurrentConfig,
+                metrics: _metrics,
+                encryptionKey: _cacheKey,
+                encryptAtRest: CurrentConfig.EncryptCacheAtRest);
+            _readPipeline = new VirtualReadPipeline(_cache, _crypto, CurrentConfig.ReadAheadBytes, _metrics,
+                new AdaptiveChunkEngine());
+            _prefetchScheduler = new PrefetchScheduler(
+                accountId => _providers.TryGetValue(accountId, out var p) ? p : null,
+                _readPipeline,
+                GetConcurrencyForProfile(CurrentConfig.WorkloadProfile));
+            _readPipeline.PrefetchScheduler = _prefetchScheduler;
         }
         StatusChanged?.Invoke();
     }
@@ -1703,8 +2291,10 @@ public sealed class SoraSyncOrchestrator : IDisposable
     {
         var cacheStats = _cache?.GetStats() ?? new CacheStats(0, CurrentConfig.MaxCacheBytes, 0, 0, 0, 0);
         int activeUploads = _uploadQueue?.GetTasks().Count(t => t.State is UploadState.Queued or UploadState.Uploading or UploadState.Paused) ?? 0;
+        int pendingSyncOps = _uploadQueue?.PendingTaskCount ?? 0;
+        string backgroundStatus = _uploadQueue?.StatusBackground ?? "Idle";
 
-        return new SyncStatusSnapshot(
+        var snapshot = new SyncStatusSnapshot(
             IsConnected: !_mounts.IsEmpty,
             IsPaused: _isPaused,
             SpaceSavedBytes: Math.Max(0, Interlocked.Read(ref _spaceSavedBytes) - cacheStats.TotalCacheBytes),
@@ -1713,11 +2303,46 @@ public sealed class SoraSyncOrchestrator : IDisposable
             CacheMaxBytes: cacheStats.MaxCacheBytes,
             ActiveUploads: activeUploads,
             RecentFiles: _recentFiles.Reverse().ToArray(),
-            LastError: _lastError);
+            LastError: _lastError)
+        {
+            BackgroundSyncStatus = backgroundStatus,
+            ActiveTransfers = _activeTransfers,
+            PendingSyncOps = pendingSyncOps,
+            NetworkLatencyMs = _networkHealth.LatestRttMs
+        };
+        return snapshot;
     }
+
+    private static int GetConcurrencyForProfile(WorkloadProfile profile)
+        => profile switch
+        {
+            WorkloadProfile.Performance => 6,
+            WorkloadProfile.Gaming => 4,
+            WorkloadProfile.Creator => 4,
+            WorkloadProfile.Developer => 2,
+            WorkloadProfile.Offline => 2,
+            _ => 4 // Balanced
+        };
+
+    private static byte[] SerializeWriteJournalRecord(WriteJournalRecord record)
+        => JsonSerializer.SerializeToUtf8Bytes(record, s_writeJournalOptions);
+
+    private static WriteJournalRecord DeserializeWriteJournalRecord(byte[] bytes)
+        => JsonSerializer.Deserialize<WriteJournalRecord>(bytes, s_writeJournalOptions)
+           ?? throw new InvalidDataException("Failed to deserialize write journal record.");
+
+    private static readonly JsonSerializerOptions s_writeJournalOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = false,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
 
     public void Dispose()
     {
+        // Rust sidecar first (best-effort clean IPC shutdown, then termination fallback).
+        try { ShutdownRustEngineAsync(CancellationToken.None).GetAwaiter().GetResult(); }
+        catch { /* best effort during disposal */ }
         _runCts?.Cancel();
         foreach (var watcher in _watchers.Values)
             watcher.Dispose();
@@ -1728,7 +2353,15 @@ public sealed class SoraSyncOrchestrator : IDisposable
         foreach (var provider in _providers.Values)
             (provider as IDisposable)?.Dispose();
         _providers.Clear();
-        _cache?.Dispose();
+        (_cache as IDisposable)?.Dispose();
+        _writeEngine?.Dispose();
+        _writeJournal?.Dispose();
+        _prefetchScheduler?.Dispose();
+        _intelligence?.Dispose();
+        try { _gamingMode?.StopWatcherAsync(CancellationToken.None).GetAwaiter().GetResult(); }
+        catch { /* best effort during disposal */ }
+        _gamingMode?.Dispose();
+        _metrics?.Dispose();
         _runCts?.Dispose();
     }
 }

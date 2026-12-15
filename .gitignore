@@ -9,9 +9,34 @@ TestResults/
 secrets.json
 oauth-defaults.json
 appsettings.Development.json
+*service-account*.json
+credentials.json
+*.key
+*.pem
+.env
 *.pfx
 *.p12
 *.snk
 node_modules/
 velorah-hero/
 CONTEXT.md
+
+# Rust build artifacts (keep rust/Cargo.lock)
+rust/target/
+**/target/
+
+# WPF / MSBuild temporary files
+*_wpftmp.csproj
+
+# Local environment, cache, database, and temp files
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+.sora-cache/
+cache/
+*.tmp
+*.bak

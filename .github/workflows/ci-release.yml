@@ -9,10 +9,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-package:
+  ci:
+    name: Build, Lint & Unit Tests (Rust + .NET)
     runs-on: windows-latest
 
     steps:
@@ -24,13 +25,64 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Restore & Build Solution
-        run: |
-          dotnet restore SoraDrive.sln
-          dotnet build SoraDrive.sln --configuration Release --no-restore
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Run Unit Tests (Non-CFAPI)
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Rust formatting check
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Rust Clippy check
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml --lib
+
+      - name: Rust release build
+        run: cargo build --manifest-path rust/Cargo.toml --release
+
+      - name: Restore .NET dependencies
+        run: dotnet restore SoraDrive.sln
+
+      - name: Build .NET solution (Release)
+        run: dotnet build SoraDrive.sln --configuration Release --no-restore
+
+      - name: Run .NET unit tests (Non-CFAPI)
         run: dotnet test SoraDrive.sln --configuration Release --no-build --filter "Category!=CloudFilter" --verbosity normal
+
+      - name: Check .NET vulnerable dependencies
+        run: dotnet list SoraDrive.sln package --vulnerable --include-transitive
+
+  package-and-release:
+    name: Package & Publish Release
+    needs: ci
+    runs-on: windows-latest
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
       - name: Install Inno Setup 6
         run: choco install innosetup -y
@@ -41,12 +93,18 @@ jobs:
           $env:PATH = "C:\Program Files (x86)\Inno Setup 6;$env:PATH"
           ./scripts/Build-Release.ps1
           $exe = Get-ChildItem dist/SoraDriveSetup-*.exe | Select-Object -First 1
-          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v1.0.0' }
+          $zip = Get-ChildItem dist/SoraDrive-win-x64.zip | Select-Object -First 1
+          $exeHash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          $zipHash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+          @(
+            "$exeHash  $($exe.Name)"
+            "$zipHash  $($zip.Name)"
+          ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v2.1.0' }
           @{
             version = $tag
             downloadUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$($exe.Name)"
-            sha256 = $hash
+            sha256 = $exeHash
           } | ConvertTo-Json | Set-Content dist/version.json
 
       - name: Upload Build Artifacts
@@ -56,6 +114,7 @@ jobs:
           path: |
             dist/SoraDriveSetup-*.exe
             dist/SoraDrive-win-x64.zip
+            dist/SHA256SUMS.txt
             dist/version.json
 
       - name: Publish GitHub Release
@@ -65,5 +124,6 @@ jobs:
           files: |
             dist/SoraDriveSetup-*.exe
             dist/SoraDrive-win-x64.zip
+            dist/SHA256SUMS.txt
             dist/version.json
           generate_release_notes: true

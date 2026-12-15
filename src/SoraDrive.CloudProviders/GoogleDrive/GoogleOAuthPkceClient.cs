@@ -57,7 +57,11 @@ public sealed class FileTokenStore : ITokenStore
         {
             if (!File.Exists(path)) return null;
             await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, useAsync: true);
-            return await JsonSerializer.DeserializeAsync<OAuthTokenSet>(fs, cancellationToken: ct).ConfigureAwait(false);
+            byte[] raw = new byte[(int)fs.Length];
+            await fs.ReadExactlyAsync(raw, ct).ConfigureAwait(false);
+            byte[] jsonBytes = TryUnprotect(raw) ?? raw;
+            return await JsonSerializer.DeserializeAsync<OAuthTokenSet>(
+                new MemoryStream(jsonBytes), cancellationToken: ct).ConfigureAwait(false);
         }
         finally
         {
@@ -73,12 +77,22 @@ public sealed class FileTokenStore : ITokenStore
         try
         {
             Directory.CreateDirectory(_rootDir);
+            using var ms = new MemoryStream();
+            await JsonSerializer.SerializeAsync(ms, tokens, cancellationToken: ct).ConfigureAwait(false);
+            byte[] jsonBytes = ms.ToArray();
+
+            // Protect at rest with Windows DPAPI (CurrentUser) when available, with
+            // transparent legacy plaintext migration on load.
+            byte[] toWrite = OperatingSystem.IsWindows()
+                ? ProtectedData.Protect(jsonBytes, null, DataProtectionScope.CurrentUser)
+                : jsonBytes;
+
             string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
             try
             {
                 await using (var fs = File.Create(tmp))
                 {
-                    await JsonSerializer.SerializeAsync(fs, tokens, cancellationToken: ct).ConfigureAwait(false);
+                    await fs.WriteAsync(toWrite, ct).ConfigureAwait(false);
                 }
                 File.Move(tmp, path, overwrite: true);
             }
@@ -116,6 +130,25 @@ public sealed class FileTokenStore : ITokenStore
     {
         string safe = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(accountId)))[..16];
         return Path.Combine(_rootDir, $"{safe}.json");
+    }
+
+    /// <summary>
+    /// Attempts to DPAPI-unprotect a token payload. Returns null when the payload is
+    /// legacy plaintext (not DPAPI-protected) so callers can deserialize it directly.
+    /// </summary>
+    private static byte[]? TryUnprotect(byte[] payload)
+    {
+        if (!OperatingSystem.IsWindows() || payload.Length == 0) return null;
+        try
+        {
+            return ProtectedData.Unprotect(payload, null, DataProtectionScope.CurrentUser);
+        }
+        catch (CryptographicException)
+        {
+            // Not a DPAPI blob (legacy plaintext token). Return null so the caller
+            // deserializes the raw bytes directly — transparent legacy migration.
+            return null;
+        }
     }
 
     private static SemaphoreSlim GetLock(string path)

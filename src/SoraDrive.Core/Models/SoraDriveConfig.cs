@@ -17,6 +17,12 @@ public sealed record CloudAccountConfig
     public string? S3Bucket { get; init; }
     public string? S3Region { get; init; }
     public string? S3AccessKeyId { get; init; }
+    public string? GcsBucket { get; init; }
+    public string? GcsPrefix { get; init; }
+    /// <summary>Google Cloud Project ID (informational, stored for UI display). </summary>
+    public string? GcsProjectId { get; init; }
+    /// <summary>External service-account JSON key file path (never embedded in the repo/installer).</summary>
+    public string? GcsCredentialsPath { get; init; }
     public string? SyncRootSubfolder { get; init; }
     public string? DeltaCursor { get; set; }
     public bool EncryptUploadsByDefault { get; init; } = true;
@@ -36,6 +42,34 @@ public sealed record SoraDriveConfig
     public string? VirtualDriveLetter { get; init; }
     public string? UpdateManifestUrl { get; init; }
     public List<CloudAccountConfig> Accounts { get; init; } = [];
+
+    // --- Story 1 extensions (all backward-compatible with sensible defaults) ---
+
+    public WorkloadProfile WorkloadProfile { get; init; } = WorkloadProfile.Balanced;
+    public CacheWriteMode WriteMode { get; init; } = CacheWriteMode.WriteBack;
+    public bool EncryptCacheAtRest { get; init; } = true;
+    public bool EnableCacheCompression { get; init; } = true;
+    public long MaxMemoryCacheBytes { get; init; } = 256L * 1024 * 1024; // 256 MiB
+    public int MaxUploadBandwidthKbps { get; init; } = 0; // 0 = unlimited
+    public int MaxDownloadBandwidthKbps { get; init; } = 0; // 0 = unlimited
+    public List<string> PinnedPaths { get; init; } = [];
+    public List<PinnedGameEntry> PinnedGames { get; init; } = [];
+    public bool EnableAutoGameDetection { get; init; } = true;
+    public long ChunkSizeTierSmallBytes { get; init; } = 64 * 1024;           // 64 KiB
+    public long ChunkSizeTierMediumBytes { get; init; } = 512 * 1024;         // 512 KiB
+    public long ChunkSizeTierLargeBytes { get; init; } = 4L * 1024 * 1024;    // 4 MiB
+    public long MinFreeDiskSpaceBytes { get; init; } = 2L * 1024 * 1024 * 1024; // 2 GiB safety floor
+
+    // --- Rust engine migration (Phase 4, opt-in, backward-compatible) ---
+
+    /// <summary>
+    /// When <see langword="true"/> and a <c>sora-engine.exe</c> sidecar is found next to the
+    /// app (or under <c>rust/target/release</c> in a dev tree), the orchestrator starts it and
+    /// mirrors workload-profile / game-pin / sync-gate calls to it over the named-pipe IPC.
+    /// When <see langword="false"/> (default) or the sidecar is absent/unhealthy, the
+    /// in-process .NET engine is used exactly as before. Absent in older config files.
+    /// </summary>
+    public bool UseRustEngine { get; init; } = false;
 }
 
 public sealed record CacheStats(
@@ -55,7 +89,14 @@ public sealed record SyncStatusSnapshot(
     long CacheMaxBytes,
     int ActiveUploads,
     IReadOnlyList<string> RecentFiles,
-    string? LastError);
+    string? LastError)
+{
+    // Story 4: network/bandwidth/background-sync telemetry.
+    public string BackgroundSyncStatus { get; init; } = "Idle";
+    public int ActiveTransfers { get; init; }
+    public int PendingSyncOps { get; init; }
+    public double NetworkLatencyMs { get; init; }
+}
 
 public sealed record UploadTaskItem
 {
@@ -75,6 +116,7 @@ public sealed record UploadTaskItem
     public string? ResumableFileSaltBase64 { get; set; }
     public string? SourceFingerprintSha256 { get; set; }
     public UploadState State { get; set; } = UploadState.Queued;
+    public SyncPriority SyncPriority { get; init; } = SyncPriority.Normal;
     public string? ErrorMessage { get; set; }
 }
 

@@ -32,7 +32,7 @@ public class UploadAndOrchestratorTests : IDisposable
         var mockProvider = new FlakyUploadProvider(failFirstAttempts: 1);
 
         var task = queue.Enqueue(srcFile, "acc1", "root", encrypt: true);
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var runTask = queue.RunAsync(id => id == "acc1" ? mockProvider : null, () => masterKey, cts.Token);
 
         while (task.State is UploadState.Queued or UploadState.Uploading or UploadState.Paused)

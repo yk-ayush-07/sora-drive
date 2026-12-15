@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$env:PATH = "$env:LocalAppData\Microsoft\dotnet;$env:PATH"
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LocalAppData\Microsoft\dotnet;$env:PATH"
 
 function Invoke-CodeSign {
     param([string]$TargetFile)
@@ -58,6 +58,27 @@ dotnet publish (Join-Path $repoRoot "src\SoraDrive.UI\SoraDrive.UI.csproj") `
 
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
+}
+
+# Rust sidecar (opt-in via UseRustEngine): build when cargo is available and
+# copy sora-engine.exe into the publish dir so ZIP + installer include it.
+# Absence is not fatal — the .NET engine remains fully functional.
+$rustEngineSrc = Join-Path $repoRoot "rust\target\release\sora-engine.exe"
+if (Get-Command cargo -ErrorAction SilentlyContinue) {
+    Write-Host "Building Rust engine (cargo build --release)..."
+    & cargo build --manifest-path (Join-Path $repoRoot "rust\sora-engine\Cargo.toml") --release
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build failed with exit code $LASTEXITCODE"
+    }
+} else {
+    Write-Warning "cargo not found on PATH; skipping Rust engine build (sora-engine.exe will be absent from this package)."
+}
+if (Test-Path $rustEngineSrc) {
+    Copy-Item $rustEngineSrc (Join-Path $publishOut "sora-engine.exe") -Force
+    Write-Host "Copied Rust engine to $publishOut\sora-engine.exe"
+    Invoke-CodeSign -TargetFile (Join-Path $publishOut "sora-engine.exe")
+} else {
+    Write-Warning "rust\target\release\sora-engine.exe not present; packaging without the Rust sidecar."
 }
 
 Invoke-CodeSign -TargetFile (Join-Path $publishOut "SoraDrive.UI.exe")

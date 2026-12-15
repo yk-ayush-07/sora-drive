@@ -1,0 +1,3 @@
+[workspace]
+members = ["sora-engine"]
+resolver = "2"

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using SoraDrive.Core.Interfaces;
 using SoraDrive.Core.Models;
+using SoraDrive.Core.Services;
 
 namespace SoraDrive.SyncEngine;
 
@@ -19,16 +20,38 @@ public sealed record IndexedCloudEntry
 }
 
 /// <summary>
+/// A crash-safe mutation recorded in the write-ahead log before being applied
+/// to the in-memory index and checkpointed to index.json.
+/// </summary>
+public sealed record IndexMutation
+{
+    public required string Type { get; init; }        // "upsert" | "remove" | "removeAccount"
+    public string? AccountId { get; init; }
+    public string? ItemId { get; init; }
+    public IndexedCloudEntry? Entry { get; init; }
+}
+
+/// <summary>
 /// Persists a lightweight searchable metadata index across mounted cloud accounts
 /// so Quick Search (Ctrl+Alt+F) finds files even in subfolders not yet opened in Explorer.
+///
+/// Crash safety: every mutating operation appends a framed entry to a WAL
+/// (<c>index.json.wal</c>) before being applied in memory. <see cref="SaveAsync"/>
+/// writes index.json atomically (temp+move) and then writes a WAL checkpoint.
+/// <see cref="LoadAsync"/> reads index.json (backward-compatible with existing files)
+/// then replays any WAL entries that arrived after the last checkpoint, so a crash
+/// between checkpoint and shutdown never loses committed metadata.
 /// </summary>
 public sealed class MetadataIndexStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
     private readonly string _indexPath;
+    private readonly string _walPath;
     private readonly ConcurrentDictionary<string, IndexedCloudEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, IReadOnlyList<CloudItem>> _folderListings = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private readonly Sha256ChecksumProvider _checksum = new();
+    private CrashSafeWriteAheadJournal<IndexMutation>? _journal;
 
     public MetadataIndexStore(string? indexPath = null)
     {
@@ -36,24 +59,55 @@ public sealed class MetadataIndexStore
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "SoraDrive",
             "index.json");
+        _walPath = _indexPath + ".wal";
     }
+
+    private CrashSafeWriteAheadJournal<IndexMutation> Journal =>
+        _journal ??= new CrashSafeWriteAheadJournal<IndexMutation>(
+            _walPath,
+            DeserializeMutation,
+            SerializeMutation,
+            _checksum);
+
+    private static byte[] SerializeMutation(IndexMutation m)
+        => JsonSerializer.SerializeToUtf8Bytes(m, JsonOptions);
+
+    private static IndexMutation DeserializeMutation(byte[] bytes)
+        => JsonSerializer.Deserialize<IndexMutation>(bytes) ?? throw new InvalidDataException("Empty WAL mutation");
 
     public async Task LoadAsync(CancellationToken ct = default)
     {
-        if (!File.Exists(_indexPath)) return;
-        try
+        // 1. Load the checkpoint file (backward-compatible with existing index.json)
+        if (File.Exists(_indexPath))
         {
-            await using var fs = new FileStream(_indexPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, useAsync: true);
-            var list = await JsonSerializer.DeserializeAsync<List<IndexedCloudEntry>>(fs, cancellationToken: ct);
-            if (list is null) return;
-
-            _entries.Clear();
-            foreach (var entry in list)
-                _entries[MakeKey(entry.AccountId, entry.ItemId)] = entry;
+            try
+            {
+                await using var fs = new FileStream(_indexPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, useAsync: true);
+                var list = await JsonSerializer.DeserializeAsync<List<IndexedCloudEntry>>(fs, cancellationToken: ct);
+                if (list is not null)
+                {
+                    _entries.Clear();
+                    foreach (var entry in list)
+                        _entries[MakeKey(entry.AccountId, entry.ItemId)] = entry;
+                }
+            }
+            catch
+            {
+                // Ignore corrupted cache index; will rebuild in background
+            }
         }
-        catch
+
+        // 2. Replay WAL mutations committed after the last checkpoint
+        if (File.Exists(_walPath))
         {
-            // Ignore corrupted cache index; will rebuild in background
+            try
+            {
+                await Journal.ReplayAsync(m => ApplyMutation(m), ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // WAL replay failure must not block startup; index may be slightly stale
+            }
         }
     }
 
@@ -82,6 +136,12 @@ public sealed class MetadataIndexStore
                     catch { }
                 }
             }
+
+            // Write a checkpoint to the WAL so future crash recovery starts from this snapshot
+            Journal.Append(new IndexMutation
+            {
+                Type = "checkpoint"
+            }, flushToDisk: true);
         }
         finally
         {
@@ -126,10 +186,35 @@ public sealed class MetadataIndexStore
             };
             _entries[MakeKey(accountId, item.Id)] = entry;
         }
+
+        // WAL: record batch upsert as individual mutation entries
+        foreach (var item in items)
+        {
+            var key = MakeKey(accountId, item.Id);
+            if (_entries.TryGetValue(key, out var entry))
+            {
+                Journal.Append(new IndexMutation
+                {
+                    Type = "upsert",
+                    AccountId = accountId,
+                    ItemId = item.Id,
+                    Entry = entry
+                }, flushToDisk: false);
+            }
+        }
     }
 
     public void RemoveItem(string accountId, string itemId)
-        => _entries.TryRemove(MakeKey(accountId, itemId), out _);
+    {
+        _entries.TryRemove(MakeKey(accountId, itemId), out _);
+
+        Journal.Append(new IndexMutation
+        {
+            Type = "remove",
+            AccountId = accountId,
+            ItemId = itemId
+        }, flushToDisk: false);
+    }
 
     public bool TryGetEntry(string accountId, string itemId, out IndexedCloudEntry? entry)
         => _entries.TryGetValue(MakeKey(accountId, itemId), out entry);
@@ -146,6 +231,12 @@ public sealed class MetadataIndexStore
             _entries.TryRemove(key, out _);
         foreach (var key in _folderListings.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
             _folderListings.TryRemove(key, out _);
+
+        Journal.Append(new IndexMutation
+        {
+            Type = "removeAccount",
+            AccountId = accountId
+        }, flushToDisk: false);
     }
 
     public IReadOnlyList<IndexedCloudEntry> Search(string query, int maxResults = 30)
@@ -193,6 +284,32 @@ public sealed class MetadataIndexStore
         }
 
         await SaveAsync(ct);
+    }
+
+    private void ApplyMutation(IndexMutation m)
+    {
+        switch (m.Type)
+        {
+            case "upsert":
+                if (m.Entry is not null && !string.IsNullOrEmpty(m.AccountId) && !string.IsNullOrEmpty(m.ItemId))
+                    _entries[MakeKey(m.AccountId, m.ItemId)] = m.Entry;
+                break;
+            case "remove":
+                if (!string.IsNullOrEmpty(m.AccountId) && !string.IsNullOrEmpty(m.ItemId))
+                    _entries.TryRemove(MakeKey(m.AccountId, m.ItemId), out _);
+                break;
+            case "removeAccount":
+                if (!string.IsNullOrEmpty(m.AccountId))
+                {
+                    string prefix = $"{m.AccountId}:";
+                    foreach (var key in _entries.Keys.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+                        _entries.TryRemove(key, out _);
+                }
+                break;
+            case "checkpoint":
+                // Checkpoint is a no-op on replay; the in-memory state already reflects it.
+                break;
+        }
     }
 
     private static string MakeKey(string accountId, string itemId) => $"{accountId}:{itemId}";

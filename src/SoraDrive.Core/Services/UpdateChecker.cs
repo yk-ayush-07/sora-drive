@@ -26,6 +26,13 @@ public static class UpdateChecker
         if (string.IsNullOrWhiteSpace(manifestUrl))
             return null;
 
+        // Manifest/integrity anchor must be HTTPS; reject plaintext http:// outright.
+        if (!Uri.TryCreate(manifestUrl, UriKind.Absolute, out var manifestUri) ||
+            !string.Equals(manifestUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
         try
         {
             using var ownedClient = httpClient is null ? new HttpClient { Timeout = TimeSpan.FromSeconds(5) } : null;
@@ -67,6 +74,13 @@ public static class UpdateChecker
             throw new InvalidOperationException("Installer updates must use HTTPS.");
         }
 
+        // Fail closed: a non-empty expected SHA-256 is mandatory before any
+        // installer bytes are downloaded, returned, or launched.
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            throw new InvalidDataException("Installer update refused: a non-empty expected SHA-256 checksum is required.");
+        }
+
         string safeTag = new string(versionTag.Where(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_').ToArray());
         if (string.IsNullOrEmpty(safeTag)) safeTag = "latest";
 
@@ -106,7 +120,8 @@ public static class UpdateChecker
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(expectedSha256))
+            // SHA-256 verification is unconditional (expectedSha256 was validated
+            // non-empty above): never return an unverified installer.
             {
                 string actualSha = Convert.ToHexString(hasher.GetHashAndReset());
                 if (!string.Equals(actualSha, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
@@ -175,6 +190,13 @@ public static class UpdateChecker
 
             if (string.IsNullOrWhiteSpace(downloadUrl))
                 return null;
+
+            // Reject plaintext/non-absolute download URLs from the manifest.
+            if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var downloadUri) ||
+                !string.Equals(downloadUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
 
             string? sha256 = null;
             if (root.TryGetProperty("sha256", out var shaEl))

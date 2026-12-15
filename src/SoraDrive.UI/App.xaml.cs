@@ -158,13 +158,19 @@ public partial class App : System.Windows.Application
         }
     }
 
+    private static readonly object s_logLock = new();
+
     private static void LogApp(string message)
     {
         try
         {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoraDrive");
-            Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "app.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}");
+            lock (s_logLock)
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SoraDrive");
+                Directory.CreateDirectory(dir);
+                // Size-capped (5 MiB, rotates to app.log.1) and credential-redacted logging.
+                LogRedaction.AppendRedactedLine(Path.Combine(dir, "app.log"), message);
+            }
         }
         catch
         {

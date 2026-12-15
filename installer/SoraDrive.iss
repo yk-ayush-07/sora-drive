@@ -1,6 +1,6 @@
 ; Normal Windows Inno Setup script for Sora Drive (per-user install, no Developer Mode or MSIX needed)
 #define MyAppName "Sora Drive"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "Sora Drive"
 #define MyAppExeName "SoraDrive.UI.exe"
 #define PublishDir "..\dist\SoraDrive-win-x64"
@@ -33,6 +33,8 @@ Name: "explorer"; Description: "Pin {#MyAppName} to File Explorer sidebar and ri
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Rust sidecar engine (optional, opt-in via UseRustEngine in config; .NET engine serves when absent)
+Source: "{#PublishDir}\sora-engine.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

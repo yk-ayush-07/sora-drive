@@ -4,13 +4,17 @@ using System.Text.Json;
 using System.Threading.Channels;
 using SoraDrive.Core.Interfaces;
 using SoraDrive.Core.Models;
+using SoraDrive.Core.Services;
+using SoraDrive.CloudProviders;
 
 namespace SoraDrive.SyncEngine;
 
 /// <summary>
 /// Manages queued uploads with optional Seekable AES-256-GCM encryption before upload,
 /// multi-device conflict-safe naming, retry backoff on transient network failures,
-/// cancellation, and optional atomic disk persistence across restarts.
+/// cancellation, sync priority (foreground/normal/background), pause/resume control,
+/// offline-mode safe queuing, debounced atomic persistence with WAL durability tracking,
+/// and bandwidth/health/metrics integration.
 /// </summary>
 public sealed class UploadQueueManager
 {
@@ -23,13 +27,33 @@ public sealed class UploadQueueManager
     private readonly ConcurrentDictionary<string, UploadTaskItem> _tasks = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _taskCts = new();
     private readonly ConcurrentDictionary<string, CachedFolderNames> _folderNamesCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly SemaphoreSlim _persistLock = new(1, 1);
     private readonly ISeekableCrypto _crypto;
     private readonly string? _persistenceFilePath;
     private readonly int _maxConcurrency;
 
+    // Debounced persistence: coalesce multiple state changes into a single atomic write.
+    private readonly Timer? _persistTimer;
+    private readonly object _persistLock = new();
+    private volatile bool _persistPending;
+    private readonly SemaphoreSlim _flushLock = new(1, 1);
+    private bool _disposed;
+
+    // Background sync control
+    private int _backgroundSyncPaused;        // 0 = running, 1 = paused
+    private int _offlineMode;                 // 0 = online, 1 = offline
+    private readonly SemaphoreSlim _backgroundGate = new(1, 1); // serializes background workers
+
+    // WAL journal for sync durability: records every persisted state mutation.
+    private readonly string? _walPath;
+    private long _walSequence;
+
     public event Action<UploadTaskItem>? TaskUpdated;
     public event Action<UploadTaskItem, CloudItem>? UploadCompleted;
+
+    // Dependencies (optional, wired by SoraSyncOrchestrator)
+    private BandwidthLimiter? _bandwidthLimiter;
+    private NetworkHealthMonitor? _networkHealth;
+    private StorageMetricsCollector? _metrics;
 
     public UploadQueueManager(
         ISeekableCrypto crypto,
@@ -39,9 +63,84 @@ public sealed class UploadQueueManager
         _crypto = crypto;
         _persistenceFilePath = persistenceFilePath;
         _maxConcurrency = Math.Max(1, maxConcurrency);
+
+        if (!string.IsNullOrEmpty(persistenceFilePath))
+        {
+            string dir = Path.GetDirectoryName(persistenceFilePath) ?? string.Empty;
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            _walPath = Path.Combine(dir, "uploads-wal.jsonl");
+        }
+
+        // Debounced persistence timer: fires every 500ms and flushes if pending.
+        _persistTimer = new Timer(_ => MaybeFlushPersistAsyncSafe(), null,
+            Timeout.Infinite, Timeout.Infinite);
     }
 
     public IReadOnlyCollection<UploadTaskItem> GetTasks() => _tasks.Values.ToArray();
+
+    public int PendingTaskCount => _tasks.Count(t => t.Value.State is UploadState.Queued or UploadState.Uploading);
+
+    /// <summary>True when background sync is paused.</summary>
+    public bool IsBackgroundSyncPaused => Volatile.Read(ref _backgroundSyncPaused) == 1;
+
+    /// <summary>True when in offline mode (ops queued, not discarded).</summary>
+    public bool IsOfflineMode => Volatile.Read(ref _offlineMode) == 1;
+
+    /// <summary>Wire bandwidth limiter, network health monitor, and metrics collector.</summary>
+    public void WireDependencies(
+        BandwidthLimiter? bandwidthLimiter = null,
+        NetworkHealthMonitor? networkHealth = null,
+        StorageMetricsCollector? metrics = null)
+    {
+        _bandwidthLimiter = bandwidthLimiter;
+        _networkHealth = networkHealth;
+        _metrics = metrics;
+    }
+
+    /// <summary>Pause background sync. Foreground uploads continue.</summary>
+    public void PauseBackgroundSync()
+    {
+        Interlocked.Exchange(ref _backgroundSyncPaused, 1);
+        UpdateBackgroundStatus();
+    }
+
+    /// <summary>Resume background sync.</summary>
+    public void ResumeBackgroundSync()
+    {
+        Interlocked.Exchange(ref _backgroundSyncPaused, 0);
+        UpdateBackgroundStatus();
+    }
+
+    /// <summary>Enter offline mode: pending ops are queued safely, not failed/discarded.</summary>
+    public void EnterOfflineMode()
+    {
+        Interlocked.Exchange(ref _offlineMode, 1);
+        UpdateBackgroundStatus();
+    }
+
+    /// <summary>Exit offline mode: queued ops resume automatically.</summary>
+    public void ExitOfflineMode()
+    {
+        Interlocked.Exchange(ref _offlineMode, 0);
+        UpdateBackgroundStatus();
+    }
+
+    private void UpdateBackgroundStatus()
+    {
+        StatusBackground = ComputeBackgroundStatus();
+    }
+
+    public string StatusBackground { get; private set; } = "Idle";
+
+    private string ComputeBackgroundStatus()
+    {
+        if (Volatile.Read(ref _offlineMode) == 1) return "Offline (queueing)";
+        if (Volatile.Read(ref _backgroundSyncPaused) == 1) return "Paused";
+        int pending = _tasks.Count(t => t.Value.State == UploadState.Queued);
+        int active = _tasks.Count(t => t.Value.State == UploadState.Uploading);
+        if (pending == 0 && active == 0) return "Idle";
+        return $"Syncing ({active} active, {pending} pending)";
+    }
 
     public async Task LoadPendingAsync(CancellationToken ct = default)
     {
@@ -79,7 +178,8 @@ public sealed class UploadQueueManager
         bool encrypt,
         string? existingRemoteFileId = null,
         string? targetMountRelativeDir = null,
-        bool deleteSourceOnSuccess = false)
+        bool deleteSourceOnSuccess = false,
+        SyncPriority priority = SyncPriority.Normal)
     {
         string normPath = Path.GetFullPath(localFilePath);
         foreach (var existing in _tasks.Values)
@@ -106,13 +206,14 @@ public sealed class UploadQueueManager
             Encrypt = encrypt,
             DeleteSourceOnSuccess = deleteSourceOnSuccess,
             TotalBytes = fi.Exists ? fi.Length : 0,
-            State = UploadState.Queued
+            State = UploadState.Queued,
+            SyncPriority = priority
         };
 
         _tasks[item.TaskId] = item;
         _channel.Writer.TryWrite(item);
         TaskUpdated?.Invoke(item);
-        _ = PersistPendingAsync();
+        RequestPersist();
         return item;
     }
 
@@ -124,7 +225,7 @@ public sealed class UploadQueueManager
         {
             item.State = UploadState.Cancelled;
             TaskUpdated?.Invoke(item);
-            _ = PersistPendingAsync();
+            RequestPersist();
         }
     }
 
@@ -146,7 +247,7 @@ public sealed class UploadQueueManager
         item.SourceFingerprintSha256 = null;
         _channel.Writer.TryWrite(item);
         TaskUpdated?.Invoke(item);
-        _ = PersistPendingAsync();
+        RequestPersist();
         return true;
     }
 
@@ -161,6 +262,7 @@ public sealed class UploadQueueManager
                 removed++;
             }
         }
+        if (removed > 0) RequestPersist();
         return removed;
     }
 
@@ -183,11 +285,48 @@ public sealed class UploadQueueManager
         {
             if (item.State == UploadState.Cancelled) continue;
 
+            // Respect offline mode and background-sync pause: wait cleanly without failing or discarding.
+            bool shouldWait = Volatile.Read(ref _offlineMode) == 1 ||
+                              (item.SyncPriority == SyncPriority.Background && Volatile.Read(ref _backgroundSyncPaused) == 1);
+            if (shouldWait)
+            {
+                item.State = UploadState.Queued;
+                TaskUpdated?.Invoke(item);
+                while (!serviceCt.IsCancellationRequested &&
+                       (Volatile.Read(ref _offlineMode) == 1 ||
+                        (item.SyncPriority == SyncPriority.Background && Volatile.Read(ref _backgroundSyncPaused) == 1)))
+                {
+                    try { await Task.Delay(50, serviceCt); } catch (OperationCanceledException) { break; }
+                }
+                if (serviceCt.IsCancellationRequested) continue;
+            }
+
+            // Background-priority tasks yield to the background gate (serialized behind
+            // foreground work). Foreground/Normal proceed immediately.
+            if (item.SyncPriority == SyncPriority.Background)
+            {
+                await _backgroundGate.WaitAsync(serviceCt).ConfigureAwait(false);
+                try
+                {
+                    if (Volatile.Read(ref _offlineMode) == 1 || Volatile.Read(ref _backgroundSyncPaused) == 1)
+                    {
+                        item.State = UploadState.Queued;
+                        TaskUpdated?.Invoke(item);
+                        _channel.Writer.TryWrite(item);
+                        continue;
+                    }
+                }
+                finally
+                {
+                    _backgroundGate.Release();
+                }
+            }
+
             if (!File.Exists(item.LocalFilePath))
             {
                 item.State = UploadState.Cancelled;
                 TaskUpdated?.Invoke(item);
-                await PersistPendingAsync(serviceCt);
+                await PersistPendingAsync(CancellationToken.None);
                 continue;
             }
 
@@ -197,7 +336,7 @@ public sealed class UploadQueueManager
                 item.State = UploadState.Failed;
                 item.ErrorMessage = $"Provider for account '{item.AccountId}' not found.";
                 TaskUpdated?.Invoke(item);
-                await PersistPendingAsync(serviceCt);
+                await PersistPendingAsync(CancellationToken.None);
                 continue;
             }
 
@@ -247,11 +386,43 @@ public sealed class UploadQueueManager
         }
     }
 
-    private async Task PersistPendingAsync(CancellationToken ct = default)
+    private void RequestPersist()
+    {
+        if (string.IsNullOrEmpty(_persistenceFilePath) || _disposed) return;
+        lock (_persistLock)
+        {
+            _persistPending = true;
+        }
+        _persistTimer?.Change(500, Timeout.Infinite);
+    }
+
+    private async void MaybeFlushPersistAsyncSafe()
+    {
+        try
+        {
+            await MaybeFlushPersistAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // Timer callbacks must not throw; persistence errors are non-fatal.
+        }
+    }
+
+    private async Task MaybeFlushPersistAsync()
+    {
+        if (_disposed) return;
+        bool pending;
+        lock (_persistLock) { pending = _persistPending; _persistPending = false; }
+        if (!pending) return;
+
+        await FlushPersistAsync(CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private async Task FlushPersistAsync(CancellationToken ct)
     {
         if (string.IsNullOrEmpty(_persistenceFilePath)) return;
 
-        await _persistLock.WaitAsync(ct);
+        await _flushLock.WaitAsync(ct);
         try
         {
             string? dir = Path.GetDirectoryName(_persistenceFilePath);
@@ -267,6 +438,9 @@ public sealed class UploadQueueManager
                 await JsonSerializer.SerializeAsync(fs, pending, JsonOptions, ct);
             }
             File.Move(tmp, _persistenceFilePath, overwrite: true);
+
+            // Append a WAL record for durability tracking.
+            await AppendWalRecordAsync(pending.Count, ct);
         }
         catch
         {
@@ -274,8 +448,36 @@ public sealed class UploadQueueManager
         }
         finally
         {
-            _persistLock.Release();
+            _flushLock.Release();
         }
+    }
+
+    private async Task AppendWalRecordAsync(int pendingCount, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(_walPath)) return;
+        try
+        {
+            long seq = Interlocked.Increment(ref _walSequence);
+            var record = new
+            {
+                seq,
+                ts = DateTimeOffset.UtcNow,
+                pendingCount
+            };
+            string line = JsonSerializer.Serialize(record) + "\n";
+            await File.AppendAllTextAsync(_walPath, line, ct);
+        }
+        catch
+        {
+            // WAL is best-effort durability tracking; never fail uploads because of it.
+        }
+    }
+
+    /// <summary>Flush any pending debounced persist synchronously. Call on dispose/shutdown.</summary>
+    public async Task FlushAsync(CancellationToken ct = default)
+    {
+        RequestPersist();
+        await FlushPersistAsync(ct).ConfigureAwait(false);
     }
 
     private async Task<CloudItem> UploadWithRetryAsync(
@@ -295,9 +497,11 @@ public sealed class UploadQueueManager
             {
                 item.State = UploadState.Paused;
                 TaskUpdated?.Invoke(item);
+                RequestPersist();
                 await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct);
                 item.State = UploadState.Uploading;
                 TaskUpdated?.Invoke(item);
+                RequestPersist();
             }
         }
 
@@ -356,6 +560,14 @@ public sealed class UploadQueueManager
             ? item.FileName
             : await ResolveConflictSafeNameAsync(item, provider, masterKey, ct);
 
+        // Bandwidth throttle for the upload payload (foreground bypasses).
+        long payloadBytes = currentLength;
+        if (_bandwidthLimiter is not null)
+            await _bandwidthLimiter.ThrottleUploadAsync(
+                payloadBytes,
+                item.SyncPriority == SyncPriority.Foreground ? BandwidthPriority.Foreground : BandwidthPriority.Normal,
+                ct);
+
         if (!item.Encrypt)
         {
             await using var plainFs = new FileStream(item.LocalFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -386,7 +598,6 @@ public sealed class UploadQueueManager
             ? Convert.FromBase64String(item.ResumableFileSaltBase64)
             : null;
 
-        // Stream deterministic SHA-256-verified encrypted chunks directly without a temporary staging file
         await using var src = new FileStream(item.LocalFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         long plaintextLength = src.Length;
         await using var encStream = _crypto.CreateDeterministicEncryptingReadStream(src, masterKey, plaintextLength, existingSalt, out var header);
@@ -427,6 +638,43 @@ public sealed class UploadQueueManager
             : await provider.UploadAsync(item.TargetParentFolderId, encFileName, encStream, encryptedLength, appProps, progress, ct);
     }
 
+    /// <summary>
+    /// Immediate (non-debounced) persist used during a single upload's resumable-session updates
+    /// to keep the persisted state consistent with in-flight session progress.
+    /// </summary>
+    private async Task PersistPendingAsync(CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(_persistenceFilePath)) return;
+
+        await _flushLock.WaitAsync(ct);
+        try
+        {
+            string? dir = Path.GetDirectoryName(_persistenceFilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            var pending = _tasks.Values
+                .Where(t => t.State is UploadState.Queued or UploadState.Uploading or UploadState.Paused)
+                .ToList();
+
+            string tmp = $"{_persistenceFilePath}.{Guid.NewGuid():N}.tmp";
+            await using (var fs = File.Create(tmp))
+            {
+                await JsonSerializer.SerializeAsync(fs, pending, JsonOptions, ct);
+            }
+            File.Move(tmp, _persistenceFilePath, overwrite: true);
+
+            await AppendWalRecordAsync(pending.Count, ct);
+        }
+        catch
+        {
+            // Non-fatal persistence error
+        }
+        finally
+        {
+            _flushLock.Release();
+        }
+    }
+
     private static async Task<string> ComputeFileSha256HexAsync(string filePath, CancellationToken ct)
     {
         await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -446,6 +694,12 @@ public sealed class UploadQueueManager
         await gate.Lock.WaitAsync(ct);
         try
         {
+            // Re-fetch the current cache entry: a previous waiter may have refreshed it
+            // while this task was blocked on the gate lock. Using the stale local
+            // `gate` would see ExpiresUtc == DateTimeOffset.MinValue and refetch
+            // the folder listing unnecessarily (causes redundant ListFolderAsync calls).
+            gate = _folderNamesCache[cacheKey];
+
             if (gate.ExpiresUtc <= DateTimeOffset.UtcNow)
             {
                 try
@@ -507,5 +761,14 @@ public sealed class UploadQueueManager
             candidate = $"{stem} (conflict {host} {stamp}-{suffix++}){ext}";
         }
         return candidate;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _persistTimer?.Dispose();
+        _flushLock.Dispose();
+        _backgroundGate.Dispose();
     }
 }

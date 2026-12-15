@@ -24,8 +24,11 @@ public sealed class S3CompatibleProvider : ICloudProvider
     private readonly string _bucket;
     private readonly string _region;
     private readonly string _accessKeyId;
-    private readonly string _secretAccessKey;
+    private string _secretAccessKey;
     private readonly HttpClient _httpClient;
+    private readonly ITokenStore? _tokenStore;
+    private readonly string _accountId;
+    private readonly Lazy<Task<string?>> _lazySecret;
 
     public string ProviderId => "s3";
     public string AccountId { get; }
@@ -43,26 +46,49 @@ public sealed class S3CompatibleProvider : ICloudProvider
         ITokenStore? tokenStore = null)
     {
         AccountId = accountId;
+        _accountId = accountId;
         DisplayName = displayName;
         _endpointBase = endpointUrl.Trim().TrimEnd('/');
         _bucket = bucket.Trim();
         _region = string.IsNullOrWhiteSpace(region) ? "auto" : region.Trim();
         _accessKeyId = accessKeyId.Trim();
         _httpClient = httpClient ?? new HttpClient();
+        _tokenStore = tokenStore;
 
         if (!string.IsNullOrEmpty(secretAccessKey))
         {
+            // Explicit secret provided — no async load needed.
             _secretAccessKey = secretAccessKey;
+            _lazySecret = new Lazy<Task<string?>>(() => Task.FromResult<string?>(secretAccessKey));
         }
         else if (tokenStore is not null)
         {
-            var stored = Task.Run(() => tokenStore.LoadAsync(accountId)).GetAwaiter().GetResult();
-            _secretAccessKey = stored?.AccessToken ?? string.Empty;
+            // Lazy async load — avoids blocking the constructor (no sync-over-async).
+            // Secret is resolved on first authenticated request via EnsureSecretLoadedAsync.
+            _lazySecret = new Lazy<Task<string?>>(async () =>
+            {
+                var token = await tokenStore.LoadAsync(_accountId);
+                return token?.AccessToken;
+            });
+            _secretAccessKey = string.Empty;
         }
         else
         {
             _secretAccessKey = string.Empty;
+            _lazySecret = new Lazy<Task<string?>>(() => Task.FromResult<string?>(string.Empty));
         }
+    }
+
+    /// <summary>
+    /// Ensures the secret access key is loaded from the token store (if not provided
+    /// explicitly in the constructor). Safe to call multiple times; only loads once.
+    /// </summary>
+    private async Task EnsureSecretLoadedAsync()
+    {
+        if (!string.IsNullOrEmpty(_secretAccessKey)) return;
+        var loaded = await _lazySecret.Value;
+        if (!string.IsNullOrEmpty(loaded))
+            _secretAccessKey = loaded;
     }
 
     public async Task<bool> AuthenticateAsync(CancellationToken ct = default)
@@ -73,6 +99,7 @@ public sealed class S3CompatibleProvider : ICloudProvider
 
     public async Task<bool> IsAuthenticatedAsync(CancellationToken ct = default)
     {
+        await EnsureSecretLoadedAsync();
         if (string.IsNullOrWhiteSpace(_accessKeyId) || string.IsNullOrWhiteSpace(_secretAccessKey))
             return false;
 
@@ -419,7 +446,7 @@ public sealed class S3CompatibleProvider : ICloudProvider
         return Task.FromResult<string?>(presignedUrl);
     }
 
-    private Task<HttpResponseMessage> SendSignedAsync(
+    private async Task<HttpResponseMessage> SendSignedAsync(
         HttpMethod method,
         string objectKey,
         string? queryString = null,
@@ -427,7 +454,8 @@ public sealed class S3CompatibleProvider : ICloudProvider
         Action<HttpRequestMessage>? configureHeaders = null,
         CancellationToken ct = default)
     {
-        return HttpRetryHelper.SendWithBackoffAsync(() =>
+        await EnsureSecretLoadedAsync();
+        return await HttpRetryHelper.SendWithBackoffAsync(() =>
         {
             byte[] body = payload ?? [];
             string path = string.IsNullOrEmpty(objectKey)
