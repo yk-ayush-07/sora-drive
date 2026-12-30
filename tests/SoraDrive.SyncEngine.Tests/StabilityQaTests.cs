@@ -20,6 +20,7 @@ namespace SoraDrive.SyncEngine.Tests;
 /// HTTP 412 conflict preservation, dedup/conflict-safe naming, and a clean
 /// orchestrator startup/shutdown lifecycle.
 /// </summary>
+[Collection("CloudFilter")]
 public sealed class StabilityQaTests : IDisposable
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"sora-stability-{Guid.NewGuid():N}");

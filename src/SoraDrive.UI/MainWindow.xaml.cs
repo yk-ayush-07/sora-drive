@@ -1129,6 +1129,49 @@ public partial class MainWindow : Window
             $"Connected '{displayName}' via SFTP!");
     }
 
+    private void BrowseGcsKey_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Select GCS Service Account JSON Key",
+            Filter = "JSON Key Files|*.json|All Files|*.*"
+        };
+        if (dlg.ShowDialog() == true)
+            GcsCredentialsPathBox.Text = dlg.FileName;
+    }
+
+    private async void ConnectGcs_Click(object sender, RoutedEventArgs e)
+    {
+        string displayName = GcsNameBox.Text.Trim();
+        string bucket = GcsBucketBox.Text.Trim();
+        string? prefix = string.IsNullOrWhiteSpace(GcsPrefixBox.Text) ? null : GcsPrefixBox.Text.Trim();
+        string? projectId = string.IsNullOrWhiteSpace(GcsProjectIdBox.Text) ? null : GcsProjectIdBox.Text.Trim();
+        string? credentialsPath = string.IsNullOrWhiteSpace(GcsCredentialsPathBox.Text) ? null : GcsCredentialsPathBox.Text.Trim();
+
+        if (string.IsNullOrEmpty(displayName) || string.IsNullOrEmpty(bucket))
+        {
+            System.Windows.MessageBox.Show("Please enter Mount Name and Bucket Name.", "Sora Drive");
+            return;
+        }
+
+        await RunConnectAsync(
+            sender,
+            "Connecting bucket...",
+            async () =>
+            {
+                await _orchestrator.AddGcsAccountAsync(
+                    displayName,
+                    bucket,
+                    prefix,
+                    projectId,
+                    credentialsPath,
+                    GcsEncryptCheck.IsChecked == true,
+                    GcsEncryptFoldersCheck.IsChecked == true);
+                GcsCredentialsPathBox.Clear();
+            },
+            $"Connected GCS bucket '{displayName}'! (Leave the key path blank to use OAuth.)");
+    }
+
     private async Task RunConnectAsync(object sender, string busyLabel, Func<Task> connectAction, string successMessage)
     {
         var btn = sender as System.Windows.Controls.Button;

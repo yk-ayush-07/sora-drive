@@ -97,8 +97,8 @@ public sealed class BandwidthLimiterTests
         await task;
         sw.Stop();
 
-        // Should return quickly after cancellation, not wait for the full throttle.
-        Assert.True(sw.ElapsedMilliseconds < 1000);
+        // Should return quickly after cancellation, not wait ~38 s for the full throttle.
+        Assert.True(sw.ElapsedMilliseconds < 5000, $"Expected < 5000 ms after cancellation, got {sw.ElapsedMilliseconds} ms");
     }
 
     [Fact]

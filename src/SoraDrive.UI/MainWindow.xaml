@@ -932,6 +932,58 @@
                                                         HorizontalAlignment="Left"/>
                                             </StackPanel>
                                         </TabItem>
+
+                                        <TabItem Header="Google Cloud Storage">
+                                            <StackPanel>
+                                                <StackPanel Margin="0,0,0,14">
+                                                    <TextBlock Text="Mount Name" Style="{StaticResource FieldLabelStyle}"/>
+                                                    <TextBox x:Name="GcsNameBox" Style="{StaticResource GlassTextBoxStyle}" Text="My GCS Bucket"/>
+                                                </StackPanel>
+
+                                                <Grid Margin="0,0,0,14">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="1.4*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0">
+                                                        <TextBlock Text="Bucket Name" Style="{StaticResource FieldLabelStyle}"/>
+                                                        <TextBox x:Name="GcsBucketBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="2">
+                                                        <TextBlock Text="Prefix (optional)" Style="{StaticResource FieldLabelStyle}"/>
+                                                        <TextBox x:Name="GcsPrefixBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                                    </StackPanel>
+                                                </Grid>
+
+                                                <Grid Margin="0,0,0,14">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="1.2*"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="0.8*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0">
+                                                        <TextBlock Text="Project ID (optional)" Style="{StaticResource FieldLabelStyle}"/>
+                                                        <TextBox x:Name="GcsProjectIdBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="2">
+                                                        <TextBlock Text="Service Account JSON Key Path" Style="{StaticResource FieldLabelStyle}"/>
+                                                        <TextBox x:Name="GcsCredentialsPathBox" Style="{StaticResource GlassTextBoxStyle}"/>
+                                                    </StackPanel>
+                                                </Grid>
+
+                                                <Button Content="Browse..." Click="BrowseGcsKey_Click" Padding="10,6" HorizontalAlignment="Left" Margin="0,0,0,14"/>
+
+                                                <Border Background="#0AFFFFFF" BorderBrush="{StaticResource GlassCardBorderBrush}" BorderThickness="1" CornerRadius="10" Padding="13,11" Margin="0,0,0,16">
+                                                    <StackPanel>
+                                                        <CheckBox x:Name="GcsEncryptCheck" Style="{StaticResource GlassCheckBoxStyle}" IsChecked="True" Content="Encrypt uploads with Zero-Knowledge Vault (.soraenc)"/>
+                                                        <CheckBox x:Name="GcsEncryptFoldersCheck" Style="{StaticResource GlassCheckBoxStyle}" IsChecked="False" Margin="0,8,0,0" Content="Also encrypt folder names (off keeps cloud folders readable)"/>
+                                                    </StackPanel>
+                                                </Border>
+
+                                                <Button Style="{StaticResource LiquidGlassButtonStyle}" Content="Connect Google Cloud Storage" Padding="26,11" Click="ConnectGcs_Click" HorizontalAlignment="Left"/>
+                                            </StackPanel>
+                                        </TabItem>
                                     </TabControl>
                                 </StackPanel>
                             </Border>

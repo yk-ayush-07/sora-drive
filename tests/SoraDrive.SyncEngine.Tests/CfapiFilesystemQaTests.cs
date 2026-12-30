@@ -16,6 +16,7 @@ namespace SoraDrive.SyncEngine.Tests;
 /// against an in-memory cloud provider, exercises the mounted filesystem, and
 /// unregisters cleanly in teardown.
 /// </summary>
+[Collection("CloudFilter")]
 [Trait("Category", "CloudFilter")]
 public sealed class CfapiFilesystemQaTests
 {

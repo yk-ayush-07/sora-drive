@@ -169,7 +169,9 @@ public class WriteCacheEngineTests : IDisposable
     public async Task WriteBack_RetryOnTransientFailure_RetainsDirtyState()
     {
         _provider.FailFirstNAttempts = 2; // Fail first 2, succeed on 3rd
-        using var engine = CreateEngine(CacheWriteMode.WriteBack);
+        // Disable background flusher so manual FlushFileAsync owns the exact retry count.
+        using var engine = CreateEngine(CacheWriteMode.WriteBack,
+            flushInterval: TimeSpan.FromHours(1));
 
         byte[] data = RandomNumberGenerator.GetBytes(10_000);
         var state = await engine.WriteAsync(

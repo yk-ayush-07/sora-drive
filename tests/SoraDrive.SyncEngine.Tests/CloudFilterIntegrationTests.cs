@@ -13,6 +13,10 @@ using SoraDrive.SyncEngine;
 
 namespace SoraDrive.SyncEngine.Tests;
 
+[CollectionDefinition("CloudFilter", DisableParallelization = true)]
+public sealed class CloudFilterCollectionDefinition;
+
+[Collection("CloudFilter")]
 [Trait("Category", "CloudFilter")]
 public class CloudFilterIntegrationTests
 {
@@ -52,12 +56,32 @@ public class CloudFilterIntegrationTests
             var fi = new FileInfo(placeholderPath);
             Assert.Equal(92L * 1024 * 1024 * 1024, fi.Length);
 
-            FileIdentity? roundTripped = manager.TryReadFileIdentity(placeholderPath);
-            Assert.NotNull(roundTripped);
-            Assert.Equal("google-drive", roundTripped!.ProviderId);
-            Assert.Equal("test-acc", roundTripped.AccountId);
-            Assert.Equal("remote-video-1", roundTripped.FileId);
-            Assert.Equal(92L * 1024 * 1024 * 1024, roundTripped.PlaintextSize);
+            // Connect the sync provider before reading placeholder identity via CreateFile /
+            // CfGetPlaceholderInfo so Windows 11 cldflt.sys accepts the metadata handle open
+            // instead of returning ERROR_FLT_INVALID_NAME_REQUEST (0x801F0005).
+            string cacheDir = Path.Combine(Path.GetTempPath(), $"sora-cfapi-cache-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(cacheDir);
+            try
+            {
+                var crypto = new SeekableAesGcmCrypto();
+                using var cache = new DiskLruCacheManager(cacheDir, 16 * 1024 * 1024);
+                var pipeline = new VirtualReadPipeline(cache, crypto);
+                var mockProvider = new InMemoryCloudProvider("test-acc", "sample-4k-92gb.mov", []);
+                using var syncProvider = new CloudFilterSyncProvider(testRoot, mockProvider, pipeline, manager, () => null);
+                syncProvider.Connect();
+
+                FileIdentity? roundTripped = manager.TryReadFileIdentity(placeholderPath);
+                Assert.NotNull(roundTripped);
+                Assert.Equal("google-drive", roundTripped!.ProviderId);
+                Assert.Equal("test-acc", roundTripped.AccountId);
+                Assert.Equal("remote-video-1", roundTripped.FileId);
+                Assert.Equal(92L * 1024 * 1024 * 1024, roundTripped.PlaintextSize);
+            }
+            finally
+            {
+                if (Directory.Exists(cacheDir))
+                    Directory.Delete(cacheDir, recursive: true);
+            }
         }
         finally
         {

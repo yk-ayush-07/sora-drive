@@ -7,6 +7,7 @@ using SoraDrive.SyncEngine;
 
 namespace SoraDrive.SyncEngine.Tests;
 
+[Collection("CloudFilter")]
 public class UploadAndOrchestratorTests : IDisposable
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"sora-orch-{Guid.NewGuid():N}");

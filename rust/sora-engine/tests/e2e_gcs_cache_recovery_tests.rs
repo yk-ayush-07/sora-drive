@@ -84,7 +84,6 @@ fn sha256_hex(data: &[u8]) -> String {
 
 #[derive(Debug, Clone)]
 struct RecordedReq {
-    method: String,
     path: String,
     authorization: Option<String>,
 }
@@ -100,7 +99,6 @@ struct ResumableSession {
     object: String,
     total: u64,
     committed: Vec<u8>,
-    expected_generation: Option<String>,
     chunks_put: usize,
 }
 
@@ -215,7 +213,6 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>, b
     {
         let mut guard = state.lock();
         guard.requests.push(RecordedReq {
-            method: request.method.clone(),
             path: request.target.clone(),
             authorization: request.header("authorization").map(str::to_string),
         });
@@ -527,7 +524,7 @@ fn handle_request(
                 body: Vec::new(),
             });
         }
-        let mut committed_after = {
+        let committed_after = {
             let session = guard.sessions.get_mut(&session_id).unwrap();
             session.chunks_put += 1;
             session.committed.truncate(start as usize);
@@ -539,7 +536,6 @@ fn handle_request(
             let keep = committed_after / 2;
             let session = guard.sessions.get_mut(&session_id).unwrap();
             session.committed.truncate(keep);
-            committed_after = keep;
             guard.resume_offsets.push(keep as u64);
             return Some(MockResponse::new(308, Vec::new()).header(
                 "Range",
@@ -584,7 +580,6 @@ fn handle_request(
                 object: name,
                 total,
                 committed: Vec::new(),
-                expected_generation: expected,
                 chunks_put: 0,
             },
         );
@@ -697,10 +692,6 @@ impl FakeCloud {
 
     fn object(&self, object: &str) -> Option<(Vec<u8>, u64)> {
         self.objects.lock().get(object).cloned()
-    }
-
-    fn object_count(&self) -> usize {
-        self.objects.lock().len()
     }
 }
 

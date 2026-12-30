@@ -10,6 +10,7 @@ using Xunit;
 
 namespace SoraDrive.SyncEngine.Tests;
 
+[Collection("CloudFilter")]
 public sealed class GamingModeManagerTests : IDisposable
 {
     private readonly string _tempDir;

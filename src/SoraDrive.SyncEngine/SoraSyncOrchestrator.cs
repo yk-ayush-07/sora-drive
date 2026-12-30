@@ -1395,7 +1395,7 @@ public sealed class SoraSyncOrchestrator : IDisposable
             _unlockedMasterKey);
     }
 
-    private void RecalculateLocalStats()
+    internal void RecalculateLocalStats()
     {
         if (!Directory.Exists(CurrentConfig.SyncRootPath))
         {

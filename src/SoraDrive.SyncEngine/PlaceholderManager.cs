@@ -455,18 +455,15 @@ public sealed class PlaceholderManager
                             pBuf,
                             (uint)buffer.Length,
                             &returned);
-                        if (!infoHr.Succeeded)
+                        if (infoHr.Value == unchecked((int)0x80070179)) // ERROR_NOT_A_CLOUD_FILE
                             isPlaceholder = false;
                     }
-                }
-                else
-                {
-                    isPlaceholder = false;
                 }
             }
             catch
             {
-                // Best-effort; attribute signal remains authoritative.
+                // Best-effort; attribute signal remains authoritative (e.g. when the
+                // sync root is temporarily disconnected and cldflt.sys returns 0x801F0005).
             }
         }
 
@@ -476,7 +473,9 @@ public sealed class PlaceholderManager
         // Win32 compressed / allocated size on disk (0 for dehydrated placeholders).
         uint high = 0;
         uint compressed = GetCompressedFileSizeW(localPath, out high);
-        long allocatedSize = ((long)high << 32) | compressed;
+        long allocatedSize = compressed == uint.MaxValue && Marshal.GetLastWin32Error() != 0
+            ? 0L
+            : ((long)high << 32) | compressed;
 
         if (!isPlaceholder)
         {
@@ -487,10 +486,12 @@ public sealed class PlaceholderManager
         else
         {
             onDiskSize = allocatedSize;
-            // A placeholder whose Offline attribute is clear AND that actually has
+            // A placeholder whose Offline/Recall flags are clear AND that actually has
             // non-zero on-disk allocation (not a 0-byte sparse/dehydrated placeholder)
             // is fully hydrated locally.
-            if ((attrs & FileAttributes.Offline) == 0 && fileSize > 0 && allocatedSize > 0)
+            bool hasRecallFlag = ((uint)attrs & RecallOnDataAccess) != 0
+                || ((uint)attrs & RecallOnOpen) != 0;
+            if ((attrs & FileAttributes.Offline) == 0 && !hasRecallFlag && fileSize > 0 && allocatedSize > 0)
                 isFullyHydrated = true;
         }
 
