@@ -60,7 +60,7 @@ const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 /// Compact identity stored inside placeholder metadata (C# `FileIdentity`).
 /// Serialized as JSON with PascalCase names, byte-compatible with placeholders
 /// created by the .NET engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct FileIdentity {
     pub provider_id: String,
@@ -72,20 +72,6 @@ pub struct FileIdentity {
     /// Object generation pinned at placeholder creation (generation-aware
     /// providers pin range reads to one object version). `None` = untracked.
     pub generation: Option<String>,
-}
-
-impl Default for FileIdentity {
-    fn default() -> Self {
-        FileIdentity {
-            provider_id: String::new(),
-            account_id: String::new(),
-            file_id: String::new(),
-            is_encrypted: false,
-            plaintext_size: 0,
-            file_salt_base64: None,
-            generation: None,
-        }
-    }
 }
 
 impl FileIdentity {
@@ -134,11 +120,7 @@ pub struct PlaceholderItem {
 }
 
 impl PlaceholderItem {
-    pub fn file(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        size: i64,
-    ) -> PlaceholderItem {
+    pub fn file(id: impl Into<String>, name: impl Into<String>, size: i64) -> PlaceholderItem {
         PlaceholderItem {
             id: id.into(),
             name: name.into(),
@@ -433,9 +415,7 @@ fn is_registered_to_sora(sync_root_path: &Path) -> bool {
     }
     let info = unsafe { &*(buffer.as_ptr() as *const CF_SYNC_ROOT_STANDARD_INFO) };
     info.HydrationPolicy.Primary == CF_HYDRATION_POLICY_FULL
-        && (info.HydrationPolicy.Modifier.0
-            & CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED.0)
-            != 0
+        && (info.HydrationPolicy.Modifier.0 & CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED.0) != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -639,16 +619,11 @@ impl PlaceholderManager {
                 CF_SET_PIN_FLAG_NONE,
             };
             let handle = open_path_handle(local_path, GENERIC_READ | GENERIC_WRITE)?;
-            unsafe {
-                CfHydratePlaceholder(handle.0, 0, -1, CF_HYDRATE_FLAG_NONE, None)
-            }
-            .map_err(|e| cf_error("CfHydratePlaceholder", e))?;
-            unsafe {
-                CfSetPinState(handle.0, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE, None)
-            }
-            .map_err(|e| cf_error("CfSetPinState(PINNED)", e))?;
-            self.pinned_paths
-                .insert(normalized_pin_key(local_path), ());
+            unsafe { CfHydratePlaceholder(handle.0, 0, -1, CF_HYDRATE_FLAG_NONE, None) }
+                .map_err(|e| cf_error("CfHydratePlaceholder", e))?;
+            unsafe { CfSetPinState(handle.0, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE, None) }
+                .map_err(|e| cf_error("CfSetPinState(PINNED)", e))?;
+            self.pinned_paths.insert(normalized_pin_key(local_path), ());
             Ok(())
         }
         #[cfg(not(windows))]
@@ -672,10 +647,8 @@ impl PlaceholderManager {
                 CfSetPinState, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE,
             };
             let handle = open_path_handle(local_path, GENERIC_READ | GENERIC_WRITE)?;
-            unsafe {
-                CfSetPinState(handle.0, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None)
-            }
-            .map_err(|e| cf_error("CfSetPinState(UNPINNED)", e))?;
+            unsafe { CfSetPinState(handle.0, CF_PIN_STATE_UNPINNED, CF_SET_PIN_FLAG_NONE, None) }
+                .map_err(|e| cf_error("CfSetPinState(UNPINNED)", e))?;
             self.pinned_paths.remove(&normalized_pin_key(local_path));
             Ok(())
         }
@@ -701,10 +674,8 @@ impl PlaceholderManager {
                 CfDehydratePlaceholder, CF_DEHYDRATE_FLAG_NONE,
             };
             let handle = open_path_handle(local_path, GENERIC_READ | GENERIC_WRITE)?;
-            unsafe {
-                CfDehydratePlaceholder(handle.0, 0, -1, CF_DEHYDRATE_FLAG_NONE, None)
-            }
-            .map_err(|e| cf_error("CfDehydratePlaceholder", e))?;
+            unsafe { CfDehydratePlaceholder(handle.0, 0, -1, CF_DEHYDRATE_FLAG_NONE, None) }
+                .map_err(|e| cf_error("CfDehydratePlaceholder", e))?;
             self.pinned_paths.remove(&normalized_pin_key(local_path));
             Ok(())
         }
@@ -717,7 +688,8 @@ impl PlaceholderManager {
 
     /// True when this manager pinned `local_path` via [`Self::hydrate_file`].
     pub fn is_pinned(&self, local_path: &Path) -> bool {
-        self.pinned_paths.contains_key(&normalized_pin_key(local_path))
+        self.pinned_paths
+            .contains_key(&normalized_pin_key(local_path))
     }
 
     /// Reads the `FileIdentity` stored in a placeholder; `None` for regular
@@ -861,19 +833,15 @@ impl PlaceholderManager {
             let wide = open_wide_path(local_path);
             let mut high: u32 = 0;
             let low = unsafe {
-                GetCompressedFileSizeW(
-                    windows::core::PCWSTR(wide.as_ptr()),
-                    Some(&mut high),
-                )
+                GetCompressedFileSizeW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut high))
             };
             on_disk_size = ((high as i64) << 32) | (low as i64);
             if !is_placeholder {
                 fully_hydrated = true;
                 on_disk_size = on_disk_size.max(file_size);
             } else {
-                fully_hydrated = attrs & FILE_ATTRIBUTE_OFFLINE == 0
-                    && file_size > 0
-                    && on_disk_size > 0;
+                fully_hydrated =
+                    attrs & FILE_ATTRIBUTE_OFFLINE == 0 && file_size > 0 && on_disk_size > 0;
             }
         }
         #[cfg(not(windows))]
@@ -958,8 +926,8 @@ fn open_path_handle(path: &Path, desired_access: u32) -> Result<OwnedHandle> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING,
+        CreateFileW, FILE_CREATION_DISPOSITION, FILE_FLAGS_AND_ATTRIBUTES,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_MODE, OPEN_EXISTING,
     };
 
     let wide = open_wide_path(path);
@@ -976,9 +944,7 @@ fn open_path_handle(path: &Path, desired_access: u32) -> Result<OwnedHandle> {
             HANDLE::default(),
         )
     }
-    .map_err(|e| {
-        SoraError::Io(std::io::Error::from_raw_os_error(e.code().0))
-    })?;
+    .map_err(|e| SoraError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
     Ok(OwnedHandle(handle))
 }
 
@@ -1037,8 +1003,7 @@ fn create_operation_info(
 #[cfg(windows)]
 fn op_param_size<T>() -> u32 {
     use windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS;
-    (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
-        + std::mem::size_of::<T>()) as u32
+    (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + std::mem::size_of::<T>()) as u32
 }
 
 /// Immutable copy of the `CF_CALLBACK_INFO` fields callbacks need after the
@@ -1057,7 +1022,9 @@ struct CallbackSnapshot {
 }
 
 #[cfg(windows)]
-unsafe fn snapshot_info(info: *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_INFO) -> CallbackSnapshot {
+unsafe fn snapshot_info(
+    info: *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_INFO,
+) -> CallbackSnapshot {
     let info = &*info;
     let identity_len = info.FileIdentityLength as usize;
     let file_identity = if info.FileIdentity.is_null() || identity_len == 0 {
@@ -1146,7 +1113,6 @@ impl ProviderInner {
             tracing::warn!(error = %e, offset, success, "CfExecute(TRANSFER_DATA) failed");
         }
     }
-
 }
 
 /// Connects to a registered sync root and services kernel callbacks
@@ -1597,13 +1563,10 @@ unsafe extern "system" fn on_notify_delete(
     let Some(inner) = inner_from_context(info) else {
         return;
     };
+    inner.delete_callback_count.fetch_add(1, Ordering::Relaxed);
     inner
-        .delete_callback_count
-        .fetch_add(1, Ordering::Relaxed);
-    inner.last_delete_identity_len.store(
-        (*info).FileIdentityLength as i64,
-        Ordering::Relaxed,
-    );
+        .last_delete_identity_len
+        .store((*info).FileIdentityLength as i64, Ordering::Relaxed);
     let snapshot = snapshot_info(info);
     let Some(identity) = FileIdentity::from_bytes(&snapshot.file_identity) else {
         return;
@@ -1632,13 +1595,10 @@ unsafe extern "system" fn on_notify_rename(
     let Some(inner) = inner_from_context(info) else {
         return;
     };
+    inner.rename_callback_count.fetch_add(1, Ordering::Relaxed);
     inner
-        .rename_callback_count
-        .fetch_add(1, Ordering::Relaxed);
-    inner.last_rename_identity_len.store(
-        (*info).FileIdentityLength as i64,
-        Ordering::Relaxed,
-    );
+        .last_rename_identity_len
+        .store((*info).FileIdentityLength as i64, Ordering::Relaxed);
     let snapshot = snapshot_info(info);
     let Some(identity) = FileIdentity::from_bytes(&snapshot.file_identity) else {
         return;
@@ -1763,8 +1723,18 @@ mod tests {
             })
             .collect();
         names.sort();
-        assert_eq!(names, vec!["".to_string(), "a".to_string(), "a/b".to_string(), "c".to_string()]);
-        assert!(manager.walk_populated_folders_safe(&root.join("missing")).is_empty());
+        assert_eq!(
+            names,
+            vec![
+                "".to_string(),
+                "a".to_string(),
+                "a/b".to_string(),
+                "c".to_string()
+            ]
+        );
+        assert!(manager
+            .walk_populated_folders_safe(&root.join("missing"))
+            .is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1891,7 +1861,11 @@ mod tests {
                 &root,
                 "test-provider",
                 "test-account",
-                &[PlaceholderItem::file("file-hello", "hello.txt", content.len() as i64)],
+                &[PlaceholderItem::file(
+                    "file-hello",
+                    "hello.txt",
+                    content.len() as i64,
+                )],
             )
             .expect("CfCreatePlaceholders");
         assert_eq!(created, 1);
@@ -1899,7 +1873,10 @@ mod tests {
         let path = root.join("hello.txt");
         let before = placeholders.get_hydration_status(&path);
         assert!(before.exists, "placeholder must exist: {before:?}");
-        assert!(before.is_placeholder, "must be a CF placeholder: {before:?}");
+        assert!(
+            before.is_placeholder,
+            "must be a CF placeholder: {before:?}"
+        );
         assert_eq!(before.file_size, content.len() as i64);
 
         let identity = placeholders
@@ -1910,10 +1887,15 @@ mod tests {
 
         // Streaming read through cldflt.sys -> FETCH_DATA callback.
         let read_back = std::fs::read(&path).expect("read placeholder streams provider bytes");
-        assert_eq!(read_back, content, "streamed bytes must match provider content");
+        assert_eq!(
+            read_back, content,
+            "streamed bytes must match provider content"
+        );
 
         // Hydrate (fetches any remaining range) + pin.
-        placeholders.hydrate_file(&path).expect("CfHydratePlaceholder + pin");
+        placeholders
+            .hydrate_file(&path)
+            .expect("CfHydratePlaceholder + pin");
         assert!(placeholders.is_pinned(&path));
         let hydrated = placeholders.get_hydration_status(&path);
         assert!(
@@ -1922,7 +1904,9 @@ mod tests {
         );
 
         // Unpin, then dehydrate (pinned files cannot dehydrate).
-        placeholders.unpin_file(&path).expect("CfSetPinState UNPINNED");
+        placeholders
+            .unpin_file(&path)
+            .expect("CfSetPinState UNPINNED");
         assert!(!placeholders.is_pinned(&path));
         placeholders
             .dehydrate_file(&path)

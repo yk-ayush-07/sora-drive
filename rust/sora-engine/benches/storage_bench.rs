@@ -156,15 +156,11 @@ struct RamSample {
 }
 
 fn ram_sample() -> BenchResult<RamSample> {
-    let mut counters = ProcessMemoryCountersEx::default();
-    counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
-    let ok = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            counters.cb,
-        )
+    let mut counters = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        ..Default::default()
     };
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok == 0 {
         return Err(format!(
             "GetProcessMemoryInfo failed: {}",
@@ -213,7 +209,11 @@ impl MockCloud {
 
 #[async_trait]
 impl CloudStorageClient for MockCloud {
-    async fn upload_new(&self, object: &str, data: Vec<u8>) -> sora_engine::error::Result<ObjectMetadata> {
+    async fn upload_new(
+        &self,
+        object: &str,
+        data: Vec<u8>,
+    ) -> sora_engine::error::Result<ObjectMetadata> {
         let mut map = self.objects.lock().unwrap();
         if map.contains_key(object) {
             return Err(SoraError::precondition_failed(
@@ -476,8 +476,16 @@ fn bench_random_write_modes(root: &Path) -> BenchResult<()> {
         .map_err(|e| e.to_string())?;
 
     for (label, mode, expected) in [
-        ("WRITEBACK", CacheWriteMode::WriteBack, WriteSyncState::PendingLocalDirty),
-        ("WRITETHROUGH", CacheWriteMode::WriteThrough, WriteSyncState::CloudAcked),
+        (
+            "WRITEBACK",
+            CacheWriteMode::WriteBack,
+            WriteSyncState::PendingLocalDirty,
+        ),
+        (
+            "WRITETHROUGH",
+            CacheWriteMode::WriteThrough,
+            WriteSyncState::CloudAcked,
+        ),
     ] {
         let cache = Arc::new(
             HybridCacheManager::new(
@@ -667,8 +675,7 @@ fn bench_concurrent(root: &Path) -> BenchResult<()> {
                             .map_err(|e| e.to_string())
                     })
                     .await;
-                    metrics
-                        .record_write_latency(t.elapsed().as_secs_f64() * 1000.0);
+                    metrics.record_write_latency(t.elapsed().as_secs_f64() * 1000.0);
                     match write_res {
                         Ok(Ok(())) => {
                             completed.fetch_add(1, Ordering::Relaxed);
@@ -687,8 +694,7 @@ fn bench_concurrent(root: &Path) -> BenchResult<()> {
                             .and_then(|o| o.ok_or_else(|| "cache miss".to_string()))
                     })
                     .await;
-                    metrics
-                        .record_read_latency(t.elapsed().as_secs_f64() * 1000.0);
+                    metrics.record_read_latency(t.elapsed().as_secs_f64() * 1000.0);
                     match read_res {
                         Ok(Ok(bytes)) if bytes == data => {
                             completed.fetch_add(1, Ordering::Relaxed);
@@ -732,7 +738,9 @@ fn bench_senc_64mib() -> BenchResult<()> {
     let mut source = vec![0u8; total];
     fill_pattern(&mut source, 0);
     let key = [7u8; 32];
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     let cpu_before = process_cpu_100ns()?;
     let cpu_wall = Instant::now();
 
@@ -826,7 +834,9 @@ fn bench_wal_recovery(root: &Path) -> BenchResult<()> {
         engine.stop();
         drop(engine);
     }
-    let committed_len = std::fs::metadata(&journal_path).map_err(|e| e.to_string())?.len();
+    let committed_len = std::fs::metadata(&journal_path)
+        .map_err(|e| e.to_string())?
+        .len();
     // Simulate a crash mid-append: torn partial frame after committed tail.
     {
         let mut raw = std::fs::OpenOptions::new()
@@ -839,7 +849,9 @@ fn bench_wal_recovery(root: &Path) -> BenchResult<()> {
             .map_err(|e| e.to_string())?;
         raw.sync_all().map_err(|e| e.to_string())?;
     }
-    let torn_len = std::fs::metadata(&journal_path).map_err(|e| e.to_string())?.len();
+    let torn_len = std::fs::metadata(&journal_path)
+        .map_err(|e| e.to_string())?
+        .len();
 
     let start = Instant::now();
     let mut journal = WriteAheadJournal::open(&journal_path).map_err(|e| e.to_string())?;
@@ -858,7 +870,9 @@ fn bench_wal_recovery(root: &Path) -> BenchResult<()> {
         .recover_pending_writes()
         .map_err(|e| e.to_string())?;
     let elapsed = start.elapsed();
-    let recovered_len = std::fs::metadata(&journal_path).map_err(|e| e.to_string())?.len();
+    let recovered_len = std::fs::metadata(&journal_path)
+        .map_err(|e| e.to_string())?
+        .len();
     engine2.stop();
     println!(
         "WAL_RECOVERY|dirty_blocks={dirty}|journal_entries={entry_count}|recovered_pending={recovered}|recovery_ms={:.3}|committed_bytes={committed_len}|torn_bytes={}|after_recovery_bytes={recovered_len}|torn_truncated={}",
@@ -887,8 +901,10 @@ fn bench_gaming(root: &Path) -> BenchResult<()> {
         pak_paths.push(path);
     }
 
-    let mut config = SoraDriveConfig::default();
-    config.min_free_disk_space_bytes = 0;
+    let config = SoraDriveConfig {
+        min_free_disk_space_bytes: 0,
+        ..Default::default()
+    };
     let metrics = Arc::new(MetricsCollector::new());
     let manager = GamingModeManager::new(
         Arc::new(StorageScheduler::new()),
@@ -921,8 +937,7 @@ fn bench_gaming(root: &Path) -> BenchResult<()> {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         for c in 0..(file_len / chunk_buf.len()) {
             let t = Instant::now();
-            file.read_exact(&mut chunk_buf)
-                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut chunk_buf).map_err(|e| e.to_string())?;
             seq_metrics.record_read_latency(t.elapsed().as_secs_f64() * 1000.0);
             let base = f * file_len + c * chunk_buf.len();
             if chunk_buf[0] != pattern_byte(base)
@@ -970,7 +985,11 @@ fn bench_gaming(root: &Path) -> BenchResult<()> {
             continue;
         }
         let base = f * file_len + offset;
-        if buf.iter().enumerate().any(|(i, b)| *b != pattern_byte(base + i)) {
+        if buf
+            .iter()
+            .enumerate()
+            .any(|(i, b)| *b != pattern_byte(base + i))
+        {
             rand_mismatches += 1;
         }
     }
@@ -997,8 +1016,8 @@ fn bench_gaming(root: &Path) -> BenchResult<()> {
     let conc_start = Instant::now();
     runtime.block_on(async {
         let mut handles = Vec::new();
-        for task in 0..4usize {
-            let path = pak_paths[task].clone();
+        for (task, pak_path) in pak_paths.iter().enumerate().take(4usize) {
+            let path = pak_path.clone();
             let conc_metrics = conc_metrics.clone();
             let conc_errors = conc_errors.clone();
             let conc_done = conc_done.clone();
@@ -1010,7 +1029,8 @@ fn bench_gaming(root: &Path) -> BenchResult<()> {
                         return;
                     }
                 };
-                let mut rng = Lcg(0x243f_6a88_85a3_08d3u64 ^ (task as u64).wrapping_mul(0x9e37_79b9));
+                let mut rng =
+                    Lcg(0x243f_6a88_85a3_08d3u64 ^ (task as u64).wrapping_mul(0x9e37_79b9));
                 let mut buf = vec![0u8; 4096];
                 for _ in 0..250 {
                     let offset = (rng.below((file_len / 4096) as u64) * 4096) as usize;
@@ -1018,14 +1038,17 @@ fn bench_gaming(root: &Path) -> BenchResult<()> {
                     let res = file
                         .seek(SeekFrom::Start(offset as u64))
                         .and_then(|_| file.read_exact(&mut buf));
-                    conc_metrics
-                        .record_read_latency(t.elapsed().as_secs_f64() * 1000.0);
+                    conc_metrics.record_read_latency(t.elapsed().as_secs_f64() * 1000.0);
                     if res.is_err() {
                         conc_errors.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let base = task * file_len + offset;
-                    if buf.iter().enumerate().any(|(i, b)| *b != pattern_byte(base + i)) {
+                    if buf
+                        .iter()
+                        .enumerate()
+                        .any(|(i, b)| *b != pattern_byte(base + i))
+                    {
                         conc_errors.fetch_add(1, Ordering::Relaxed);
                     } else {
                         conc_done.fetch_add(1, Ordering::Relaxed);

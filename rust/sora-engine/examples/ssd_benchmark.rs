@@ -108,14 +108,19 @@ fn process_cpu_100ns() -> Result<u64, String> {
         )
     };
     if ok == 0 {
-        return Err(format!("GetProcessTimes: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "GetProcessTimes: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(filetime_100ns(&kernel) + filetime_100ns(&user))
 }
 
 fn peak_working_set_mb() -> f64 {
-    let mut counters = ProcessMemoryCountersEx::default();
-    counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    let mut counters = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        ..Default::default()
+    };
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok == 0 {
         0.0
@@ -196,7 +201,7 @@ fn emit(
     workload: &str,
     bytes: u64,
     ops: u64,
-    lat_us: &mut Vec<f64>,
+    lat_us: &mut [f64],
     window: Window,
     api_requests: u64,
     net_bytes: u64,
@@ -298,7 +303,7 @@ fn run_ssd(root: &Path) -> Result<(), String> {
             "seq_write_32mib_flush",
             0,
             1,
-            &mut vec![flush_us],
+            &mut [flush_us],
             w,
             0,
             0,
@@ -315,7 +320,7 @@ fn run_ssd(root: &Path) -> Result<(), String> {
             "ssd_ntfs",
             "seq_read_32mib",
             total,
-            (total / chunk as u64) as u64,
+            total / chunk as u64,
             &mut lat,
             w,
             0,
@@ -385,7 +390,9 @@ fn run_ssd(root: &Path) -> Result<(), String> {
         for _ in 0..1000 {
             let off = rng.below((data.len() / KIB4) as u64) * KIB4 as u64;
             let t = Instant::now();
-            let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
+            let r = file
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| file.read_exact(&mut buf));
             lat.push(t.elapsed().as_secs_f64() * 1e6);
             match r {
                 Ok(()) if buf[..] == data[off as usize..off as usize + KIB4] => {}
@@ -455,7 +462,9 @@ fn run_ssd(root: &Path) -> Result<(), String> {
         for _ in 0..500 {
             let off = rng.below((data.len() / KIB64) as u64) * KIB64 as u64;
             let t = Instant::now();
-            let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
+            let r = file
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| file.read_exact(&mut buf));
             lat.push(t.elapsed().as_secs_f64() * 1e6);
             match r {
                 Ok(()) if buf[..] == data[off as usize..off as usize + KIB64] => {}
@@ -565,8 +574,12 @@ fn run_ssd(root: &Path) -> Result<(), String> {
                 for _ in 0..500 {
                     let off = rng.below(2048) * KIB4 as u64;
                     let start = Instant::now();
-                    let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
-                    lat.lock().unwrap().push(start.elapsed().as_secs_f64() * 1e6);
+                    let r = file
+                        .seek(SeekFrom::Start(off))
+                        .and_then(|_| file.read_exact(&mut buf));
+                    lat.lock()
+                        .unwrap()
+                        .push(start.elapsed().as_secs_f64() * 1e6);
                     if r.is_err() {
                         errors.fetch_add(1, Ordering::Relaxed);
                     }
@@ -587,7 +600,10 @@ fn run_ssd(root: &Path) -> Result<(), String> {
             0,
             0,
             None,
-            &format!("4 threads, 8 MiB shared file, errors={}", errors.load(Ordering::Relaxed)),
+            &format!(
+                "4 threads, 8 MiB shared file, errors={}",
+                errors.load(Ordering::Relaxed)
+            ),
         );
     }
 
@@ -617,7 +633,9 @@ fn run_ssd(root: &Path) -> Result<(), String> {
                         errors.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    lat.lock().unwrap().push(start.elapsed().as_secs_f64() * 1e6);
+                    lat.lock()
+                        .unwrap()
+                        .push(start.elapsed().as_secs_f64() * 1e6);
                 }
                 if file.sync_all().is_err() {
                     errors.fetch_add(1, Ordering::Relaxed);
@@ -638,7 +656,10 @@ fn run_ssd(root: &Path) -> Result<(), String> {
             0,
             0,
             None,
-            &format!("4 threads x 8 MiB distinct files, each fsynced, errors={}", errors.load(Ordering::Relaxed)),
+            &format!(
+                "4 threads x 8 MiB distinct files, each fsynced, errors={}",
+                errors.load(Ordering::Relaxed)
+            ),
         );
     }
 
@@ -671,7 +692,10 @@ impl MemSource {
     }
 
     fn add(&self, id: &str, data: Vec<u8>) {
-        self.files.lock().unwrap().insert(id.to_string(), Arc::new(data));
+        self.files
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Arc::new(data));
     }
 
     fn snapshot(&self) -> (u64, u64, u64, u64) {
@@ -711,7 +735,8 @@ impl PlaceholderDataSource for MemSource {
             .map_err(|e| SoraError::Internal(e.to_string()))?
         {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            self.fetch_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.fetch_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             return Ok(bytes);
         }
 
@@ -727,7 +752,8 @@ impl PlaceholderDataSource for MemSource {
         self.cache
             .write_range(ACCOUNT, &identity.file_id, block_start, &full)
             .map_err(|e| SoraError::Internal(e.to_string()))?;
-        self.fetch_bytes.fetch_add(full.len() as u64, Ordering::Relaxed);
+        self.fetch_bytes
+            .fetch_add(full.len() as u64, Ordering::Relaxed);
         let out = self
             .cache
             .try_read_range(ACCOUNT, &identity.file_id, off, len)
@@ -905,7 +931,7 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
             "cfapi_cold",
             "seq_read_32mib",
             total,
-            (total / chunk as u64) as u64,
+            total / chunk as u64,
             &mut lat,
             w,
             calls1 - calls0,
@@ -928,7 +954,9 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
         for _ in 0..1000 {
             let off = rng.below(2048) * KIB4 as u64;
             let t = Instant::now();
-            let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
+            let r = file
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| file.read_exact(&mut buf));
             lat.push(t.elapsed().as_secs_f64() * 1e6);
             if r.is_err() {
                 bad += 1;
@@ -945,7 +973,9 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
             calls1 - calls0,
             bytes1 - bytes0,
             ratio(hits1 - hits0, miss1 - miss0),
-            &format!("8 MiB fresh placeholder, errors={bad}, first touch hydrates 4 MiB cache blocks"),
+            &format!(
+                "8 MiB fresh placeholder, errors={bad}, first touch hydrates 4 MiB cache blocks"
+            ),
         );
     }
 
@@ -962,7 +992,9 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
         for _ in 0..500 {
             let off = rng.below((16 * 1024 * 1024 / KIB64) as u64) * KIB64 as u64;
             let t = Instant::now();
-            let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
+            let r = file
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| file.read_exact(&mut buf));
             lat.push(t.elapsed().as_secs_f64() * 1e6);
             if r.is_err() {
                 bad += 1;
@@ -1021,7 +1053,7 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
             "cfapi_warm",
             "seq_read_32mib",
             total,
-            (total / chunk as u64) as u64,
+            total / chunk as u64,
             &mut lat,
             w,
             calls1 - calls0,
@@ -1044,7 +1076,9 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
         for _ in 0..1000 {
             let off = rng.below(2048) * KIB4 as u64;
             let t = Instant::now();
-            let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
+            let r = file
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| file.read_exact(&mut buf));
             lat.push(t.elapsed().as_secs_f64() * 1e6);
             if r.is_err() {
                 bad += 1;
@@ -1078,7 +1112,9 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
         for _ in 0..500 {
             let off = rng.below((16 * 1024 * 1024 / KIB64) as u64) * KIB64 as u64;
             let t = Instant::now();
-            let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
+            let r = file
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| file.read_exact(&mut buf));
             lat.push(t.elapsed().as_secs_f64() * 1e6);
             if r.is_err() {
                 bad += 1;
@@ -1152,8 +1188,12 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
                 for _ in 0..500 {
                     let off = rng.below(2048) * KIB4 as u64;
                     let start = Instant::now();
-                    let r = file.seek(SeekFrom::Start(off)).and_then(|_| file.read_exact(&mut buf));
-                    lat.lock().unwrap().push(start.elapsed().as_secs_f64() * 1e6);
+                    let r = file
+                        .seek(SeekFrom::Start(off))
+                        .and_then(|_| file.read_exact(&mut buf));
+                    lat.lock()
+                        .unwrap()
+                        .push(start.elapsed().as_secs_f64() * 1e6);
                     if r.is_err() {
                         errors.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1175,13 +1215,21 @@ fn run_cfapi(root: &Path, cache_root: &Path) -> Result<(), String> {
             calls1 - calls0,
             bytes1 - bytes0,
             ratio(hits1 - hits0, miss1 - miss0),
-            &format!("hydrated 8 MiB placeholder, 4 threads, errors={}", errors.load(Ordering::Relaxed)),
+            &format!(
+                "hydrated 8 MiB placeholder, 4 threads, errors={}",
+                errors.load(Ordering::Relaxed)
+            ),
         );
     }
 
     // Writes through CFAPI are not a cloud path here: the provider registers
     // FETCH/notify callbacks only, so writes land on the hydrated NTFS file.
-    for w in ["seq_write_32mib", "rand_write_4kib_1000", "large_transfer_32mib_wr_rd", "concurrent_writes_4x8mib"] {
+    for w in [
+        "seq_write_32mib",
+        "rand_write_4kib_1000",
+        "large_transfer_32mib_wr_rd",
+        "concurrent_writes_4x8mib",
+    ] {
         not_tested(
             "cfapi",
             w,
@@ -1290,7 +1338,12 @@ fn run() -> Result<(), String> {
         let _ = std::fs::remove_dir_all(p);
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    println!("BENCH_ROOT|ssd={}|cfapi={}|cache={}", ssd_root.display(), cfapi_root.display(), cache_root.display());
+    println!(
+        "BENCH_ROOT|ssd={}|cfapi={}|cache={}",
+        ssd_root.display(),
+        cfapi_root.display(),
+        cache_root.display()
+    );
 
     run_ssd(&ssd_root)?;
 

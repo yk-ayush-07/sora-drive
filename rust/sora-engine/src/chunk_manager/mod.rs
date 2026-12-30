@@ -127,17 +127,9 @@ impl ChunkPlan {
 }
 
 /// Selects chunk tiers and plans chunk boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AdaptiveChunkEngine {
     policy: AdaptiveChunkPolicy,
-}
-
-impl Default for AdaptiveChunkEngine {
-    fn default() -> Self {
-        AdaptiveChunkEngine {
-            policy: AdaptiveChunkPolicy::default(),
-        }
-    }
 }
 
 impl AdaptiveChunkEngine {
@@ -196,9 +188,7 @@ impl AdaptiveChunkEngine {
                 // Metadata-heavy / random access: small chunks.
                 small
             }
-            WorkloadType::Sequential
-            | WorkloadType::LargeTransfer
-            | WorkloadType::VideoEditing => {
+            WorkloadType::Sequential | WorkloadType::LargeTransfer | WorkloadType::VideoEditing => {
                 // Large sequential streaming: large chunks.
                 large
             }
@@ -221,11 +211,7 @@ impl AdaptiveChunkEngine {
         }
     }
 
-    fn select_by_size_and_profile(
-        &self,
-        file_size: u64,
-        profile: WorkloadProfile,
-    ) -> u64 {
+    fn select_by_size_and_profile(&self, file_size: u64, profile: WorkloadProfile) -> u64 {
         let small = self.policy.tier_small_bytes;
         let medium = self.policy.tier_medium_bytes;
         let large = self.policy.tier_large_bytes;
@@ -251,8 +237,7 @@ impl AdaptiveChunkEngine {
                     small
                 }
             }
-            WorkloadProfile::Balanced
-            | WorkloadProfile::Performance => {
+            WorkloadProfile::Balanced | WorkloadProfile::Performance => {
                 // <= small -> small, <= large -> medium, > large -> large.
                 if file_size > large {
                     large
@@ -281,8 +266,7 @@ impl AdaptiveChunkEngine {
             });
         }
 
-        let chunk_count_u128 = (plaintext_length as u128 + tier_size_bytes as u128 - 1)
-            / tier_size_bytes as u128;
+        let chunk_count_u128 = (plaintext_length as u128).div_ceil(tier_size_bytes as u128);
         let chunk_count = usize::try_from(chunk_count_u128).map_err(|_| {
             SoraError::InvalidArgument(format!(
                 "plaintext of {plaintext_length} bytes at tier {tier_size_bytes} needs \
@@ -466,12 +450,11 @@ impl ChunkManifestStore {
             return Ok(None);
         }
         let bytes = std::fs::read(&file_path)?;
-        let manifest: ChunkManifest = serde_json::from_slice(&bytes).map_err(|e| {
-            SoraError::Corruption {
+        let manifest: ChunkManifest =
+            serde_json::from_slice(&bytes).map_err(|e| SoraError::Corruption {
                 path: Some(file_path.clone()),
                 message: format!("chunk manifest is not valid JSON: {e}"),
-            }
-        })?;
+            })?;
         Ok(Some(manifest))
     }
 
@@ -529,43 +512,160 @@ mod tests {
         let large = 4 * 1024 * 1024;
 
         // Empty/tiny always small, regardless of workload.
-        assert_eq!(engine.select_tier_size(0, WorkloadType::Sequential, WorkloadProfile::Balanced), small);
-        assert_eq!(engine.select_tier_size(1024, WorkloadType::Sequential, WorkloadProfile::Gaming), small);
-        assert_eq!(engine.select_tier_size(small, WorkloadType::VideoEditing, WorkloadProfile::Creator), small);
+        assert_eq!(
+            engine.select_tier_size(0, WorkloadType::Sequential, WorkloadProfile::Balanced),
+            small
+        );
+        assert_eq!(
+            engine.select_tier_size(1024, WorkloadType::Sequential, WorkloadProfile::Gaming),
+            small
+        );
+        assert_eq!(
+            engine.select_tier_size(small, WorkloadType::VideoEditing, WorkloadProfile::Creator),
+            small
+        );
 
         // Random/dev always small.
-        assert_eq!(engine.select_tier_size(10 * 1024 * 1024, WorkloadType::RandomAccess, WorkloadProfile::Balanced), small);
-        assert_eq!(engine.select_tier_size(10 * 1024 * 1024, WorkloadType::SoftwareDevelopment, WorkloadProfile::Performance), small);
+        assert_eq!(
+            engine.select_tier_size(
+                10 * 1024 * 1024,
+                WorkloadType::RandomAccess,
+                WorkloadProfile::Balanced
+            ),
+            small
+        );
+        assert_eq!(
+            engine.select_tier_size(
+                10 * 1024 * 1024,
+                WorkloadType::SoftwareDevelopment,
+                WorkloadProfile::Performance
+            ),
+            small
+        );
 
         // Sequential / transfer / video always large (once past small).
-        assert_eq!(engine.select_tier_size(small + 1, WorkloadType::Sequential, WorkloadProfile::Balanced), large);
-        assert_eq!(engine.select_tier_size(small + 1, WorkloadType::LargeTransfer, WorkloadProfile::Balanced), large);
-        assert_eq!(engine.select_tier_size(small + 1, WorkloadType::VideoEditing, WorkloadProfile::Balanced), large);
+        assert_eq!(
+            engine.select_tier_size(
+                small + 1,
+                WorkloadType::Sequential,
+                WorkloadProfile::Balanced
+            ),
+            large
+        );
+        assert_eq!(
+            engine.select_tier_size(
+                small + 1,
+                WorkloadType::LargeTransfer,
+                WorkloadProfile::Balanced
+            ),
+            large
+        );
+        assert_eq!(
+            engine.select_tier_size(
+                small + 1,
+                WorkloadType::VideoEditing,
+                WorkloadProfile::Balanced
+            ),
+            large
+        );
 
         // Gaming workload: > medium -> large, otherwise medium.
-        assert_eq!(engine.select_tier_size(100 * 1024 * 1024, WorkloadType::Gaming, WorkloadProfile::Balanced), large);
-        assert_eq!(engine.select_tier_size(medium, WorkloadType::Gaming, WorkloadProfile::Balanced), medium);
-        assert_eq!(engine.select_tier_size(small + 1, WorkloadType::Gaming, WorkloadProfile::Balanced), medium);
+        assert_eq!(
+            engine.select_tier_size(
+                100 * 1024 * 1024,
+                WorkloadType::Gaming,
+                WorkloadProfile::Balanced
+            ),
+            large
+        );
+        assert_eq!(
+            engine.select_tier_size(medium, WorkloadType::Gaming, WorkloadProfile::Balanced),
+            medium
+        );
+        assert_eq!(
+            engine.select_tier_size(small + 1, WorkloadType::Gaming, WorkloadProfile::Balanced),
+            medium
+        );
 
         // DataProcessing: > large -> large, otherwise medium.
-        assert_eq!(engine.select_tier_size(large + 1, WorkloadType::DataProcessing, WorkloadProfile::Balanced), large);
-        assert_eq!(engine.select_tier_size(large, WorkloadType::DataProcessing, WorkloadProfile::Balanced), medium);
+        assert_eq!(
+            engine.select_tier_size(
+                large + 1,
+                WorkloadType::DataProcessing,
+                WorkloadProfile::Balanced
+            ),
+            large
+        );
+        assert_eq!(
+            engine.select_tier_size(
+                large,
+                WorkloadType::DataProcessing,
+                WorkloadProfile::Balanced
+            ),
+            medium
+        );
 
         // General + Balanced/Performance: size-tiered at small/large.
-        assert_eq!(engine.select_tier_size(small + 1, WorkloadType::General, WorkloadProfile::Balanced), medium);
-        assert_eq!(engine.select_tier_size(large, WorkloadType::General, WorkloadProfile::Performance), medium);
-        assert_eq!(engine.select_tier_size(large + 1, WorkloadType::General, WorkloadProfile::Balanced), large);
+        assert_eq!(
+            engine.select_tier_size(small + 1, WorkloadType::General, WorkloadProfile::Balanced),
+            medium
+        );
+        assert_eq!(
+            engine.select_tier_size(large, WorkloadType::General, WorkloadProfile::Performance),
+            medium
+        );
+        assert_eq!(
+            engine.select_tier_size(large + 1, WorkloadType::General, WorkloadProfile::Balanced),
+            large
+        );
 
         // General + Gaming/Creator profiles: boundaries move down.
-        assert_eq!(engine.select_tier_size(small + 1, WorkloadType::General, WorkloadProfile::Creator), medium);
-        assert_eq!(engine.select_tier_size(medium + 1, WorkloadType::General, WorkloadProfile::Gaming), large);
-        assert_eq!(engine.select_tier_size(medium, WorkloadType::General, WorkloadProfile::Gaming), medium);
+        assert_eq!(
+            engine.select_tier_size(small + 1, WorkloadType::General, WorkloadProfile::Creator),
+            medium
+        );
+        assert_eq!(
+            engine.select_tier_size(medium + 1, WorkloadType::General, WorkloadProfile::Gaming),
+            large
+        );
+        assert_eq!(
+            engine.select_tier_size(medium, WorkloadType::General, WorkloadProfile::Gaming),
+            medium
+        );
 
         // General + Developer/Offline profiles: boundaries double.
-        assert_eq!(engine.select_tier_size(1 * 1024 * 1024, WorkloadType::General, WorkloadProfile::Developer), small);
-        assert_eq!(engine.select_tier_size(2 * medium, WorkloadType::General, WorkloadProfile::Developer), small);
-        assert_eq!(engine.select_tier_size(2 * medium + 1, WorkloadType::General, WorkloadProfile::Offline), medium);
-        assert_eq!(engine.select_tier_size(2 * large + 1, WorkloadType::General, WorkloadProfile::Developer), large);
+        assert_eq!(
+            engine.select_tier_size(
+                1024 * 1024,
+                WorkloadType::General,
+                WorkloadProfile::Developer
+            ),
+            small
+        );
+        assert_eq!(
+            engine.select_tier_size(
+                2 * medium,
+                WorkloadType::General,
+                WorkloadProfile::Developer
+            ),
+            small
+        );
+        assert_eq!(
+            engine.select_tier_size(
+                2 * medium + 1,
+                WorkloadType::General,
+                WorkloadProfile::Offline
+            ),
+            medium
+        );
+        assert_eq!(
+            engine.select_tier_size(
+                2 * large + 1,
+                WorkloadType::General,
+                WorkloadProfile::Developer
+            ),
+            large
+        );
     }
 
     #[test]
@@ -577,8 +677,14 @@ mod tests {
             min_free_disk_space_bytes: 0,
         };
         let engine = AdaptiveChunkEngine::new(policy);
-        assert_eq!(engine.select_tier_size(2048, WorkloadType::General, WorkloadProfile::Balanced), 4096);
-        assert_eq!(engine.select_tier_size(2048, WorkloadType::Sequential, WorkloadProfile::Balanced), 16384);
+        assert_eq!(
+            engine.select_tier_size(2048, WorkloadType::General, WorkloadProfile::Balanced),
+            4096
+        );
+        assert_eq!(
+            engine.select_tier_size(2048, WorkloadType::Sequential, WorkloadProfile::Balanced),
+            16384
+        );
     }
 
     #[test]
@@ -591,11 +697,25 @@ mod tests {
 
         let exact = engine.plan_chunks(4096, 4096).expect("plan exact");
         assert_eq!(exact.chunk_count(), 1);
-        assert_eq!(exact.chunks[0], ChunkRange { index: 0, offset: 0, length: 4096 });
+        assert_eq!(
+            exact.chunks[0],
+            ChunkRange {
+                index: 0,
+                offset: 0,
+                length: 4096
+            }
+        );
 
         let spill = engine.plan_chunks(4097, 4096).expect("plan spill");
         assert_eq!(spill.chunk_count(), 2);
-        assert_eq!(spill.chunks[1], ChunkRange { index: 1, offset: 4096, length: 1 });
+        assert_eq!(
+            spill.chunks[1],
+            ChunkRange {
+                index: 1,
+                offset: 4096,
+                length: 1
+            }
+        );
 
         let three = engine.plan_chunks(10, 4).expect("plan ten by four");
         assert_eq!(three.chunk_count(), 3);
@@ -623,7 +743,10 @@ mod tests {
         assert_eq!(manifest.total_bytes, 100);
         assert_eq!(manifest.chunked_bytes, 100);
         assert_eq!(manifest.chunks.len(), 7); // ceil(100/16)
-        assert_eq!(manifest.chunks[0].sha256, integrity::sha256_hex(&content[0..16]));
+        assert_eq!(
+            manifest.chunks[0].sha256,
+            integrity::sha256_hex(&content[0..16])
+        );
         assert!(manifest.missing_chunks(&content).is_empty());
         assert!(verify_chunk(&manifest.chunks[3], &content));
 
@@ -648,12 +771,13 @@ mod tests {
         let store = ChunkManifestStore::new(dir.join("manifests")).expect("store");
         let engine = AdaptiveChunkEngine::default();
         let content = b"hello chunked world, hello manifest store";
-        let plan = engine
-            .plan_chunks(content.len() as u64, 8)
-            .expect("plan");
+        let plan = engine.plan_chunks(content.len() as u64, 8).expect("plan");
         let manifest = ChunkManifest::from_content("account-9", "file-9", content, &plan);
 
-        assert!(store.load("account-9", "file-9").expect("load missing").is_none());
+        assert!(store
+            .load("account-9", "file-9")
+            .expect("load missing")
+            .is_none());
         store.save(&manifest).expect("save");
 
         let loaded = store
@@ -673,7 +797,10 @@ mod tests {
         assert!(json.contains("\"tierSizeBytes\":8"), "json: {json}");
 
         store.delete("account-9", "file-9").expect("delete");
-        assert!(store.load("account-9", "file-9").expect("load deleted").is_none());
+        assert!(store
+            .load("account-9", "file-9")
+            .expect("load deleted")
+            .is_none());
         // Deleting again is a no-op.
         store.delete("account-9", "file-9").expect("delete again");
 

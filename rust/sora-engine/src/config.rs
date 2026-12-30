@@ -78,8 +78,9 @@ pub const DEFAULT_MAX_MEMORY_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Workload profile (C# `WorkloadProfile`): tunes cache, chunking,
 /// read-ahead and sync behavior. Serialized by name (`"Balanced"`, ...).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum WorkloadProfile {
+    #[default]
     Balanced,
     Performance,
     Gaming,
@@ -88,29 +89,19 @@ pub enum WorkloadProfile {
     Offline,
 }
 
-impl Default for WorkloadProfile {
-    fn default() -> Self {
-        WorkloadProfile::Balanced
-    }
-}
-
 /// Cache write mode (C# `CacheWriteMode`): WriteThrough persists to cloud
 /// synchronously; WriteBack acknowledges locally and flushes in background.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CacheWriteMode {
     WriteThrough,
+    #[default]
     WriteBack,
 }
 
-impl Default for CacheWriteMode {
-    fn default() -> Self {
-        CacheWriteMode::WriteBack
-    }
-}
-
 /// Detected workload type (C# `WorkloadType`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum WorkloadType {
+    #[default]
     General,
     Gaming,
     VideoEditing,
@@ -119,12 +110,6 @@ pub enum WorkloadType {
     DataProcessing,
     Sequential,
     RandomAccess,
-}
-
-impl Default for WorkloadType {
-    fn default() -> Self {
-        WorkloadType::General
-    }
 }
 
 /// Per-account cloud configuration (C# `CloudAccountConfig`).

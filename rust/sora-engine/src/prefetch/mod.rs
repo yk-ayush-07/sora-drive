@@ -49,10 +49,12 @@ impl SequentialAccessDetector {
             return;
         }
         let mut histories = self.histories.lock();
-        let history = histories.entry(file_key.to_string()).or_insert_with(|| AccessHistory {
-            entries: Vec::new(),
-            lookahead_chunks: INITIAL_LOOKAHEAD_CHUNKS,
-        });
+        let history = histories
+            .entry(file_key.to_string())
+            .or_insert_with(|| AccessHistory {
+                entries: Vec::new(),
+                lookahead_chunks: INITIAL_LOOKAHEAD_CHUNKS,
+            });
         history.entries.push((offset, length));
         if history.entries.len() > MAX_HISTORY {
             history.entries.remove(0);
@@ -63,7 +65,12 @@ impl SequentialAccessDetector {
     /// access is sequential/strided; each qualifying call doubles the window
     /// (capped at 8). A non-sequential pattern resets the window to 1 and
     /// returns `(false, 1)`.
-    pub fn try_get_lookahead(&self, file_key: &str, _current_offset: i64, _current_length: i64) -> (bool, usize) {
+    pub fn try_get_lookahead(
+        &self,
+        file_key: &str,
+        _current_offset: i64,
+        _current_length: i64,
+    ) -> (bool, usize) {
         if file_key.is_empty() {
             return (false, INITIAL_LOOKAHEAD_CHUNKS);
         }
@@ -78,7 +85,8 @@ impl SequentialAccessDetector {
             history.lookahead_chunks = INITIAL_LOOKAHEAD_CHUNKS;
             return (false, INITIAL_LOOKAHEAD_CHUNKS);
         }
-        let next = (history.lookahead_chunks * 2).clamp(INITIAL_LOOKAHEAD_CHUNKS, MAX_LOOKAHEAD_CHUNKS);
+        let next =
+            (history.lookahead_chunks * 2).clamp(INITIAL_LOOKAHEAD_CHUNKS, MAX_LOOKAHEAD_CHUNKS);
         history.lookahead_chunks = next;
         (true, next)
     }
@@ -209,9 +217,8 @@ impl PrefetchRequest {
 /// Fetcher executed for every (non-cancelled) prefetch: given the request it
 /// must produce the bytes into cache (real engines) or observe/inspect them
 /// (tests). It should poll [`PrefetchRequest::is_cancelled`] while blocked.
-pub type PrefetchFetcher = Arc<
-    dyn Fn(PrefetchRequest) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync,
->;
+pub type PrefetchFetcher =
+    Arc<dyn Fn(PrefetchRequest) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
 /// Prioritized prefetch scheduler with bounded concurrency and per-file
 /// cancellation (C# `PrefetchScheduler`).
@@ -246,7 +253,10 @@ impl PrefetchScheduler {
     /// bookkeeping). Must be called from within a Tokio runtime, because the
     /// background drain loop is spawned on the current handle.
     pub fn new(max_concurrency: usize) -> Self {
-        PrefetchScheduler::with_fetcher(max_concurrency, Arc::new(|_req| Box::pin(async { Ok(()) })))
+        PrefetchScheduler::with_fetcher(
+            max_concurrency,
+            Arc::new(|_req| Box::pin(async { Ok(()) })),
+        )
     }
 
     pub fn with_fetcher(max_concurrency: usize, fetcher: PrefetchFetcher) -> Self {
@@ -385,7 +395,10 @@ fn track(in_flight: &Mutex<HashMap<String, Vec<PrefetchCancellation>>>, request:
         .push(request.cancellation.clone());
 }
 
-fn untrack(in_flight: &Mutex<HashMap<String, Vec<PrefetchCancellation>>>, request: &PrefetchRequest) {
+fn untrack(
+    in_flight: &Mutex<HashMap<String, Vec<PrefetchCancellation>>>,
+    request: &PrefetchRequest,
+) {
     let mut map = in_flight.lock();
     if let Some(list) = map.get_mut(&request.file_key) {
         list.retain(|c| !Arc::ptr_eq(&c.flag, &request.cancellation.flag));
@@ -433,7 +446,12 @@ async fn acquire(
         if request.is_cancelled() {
             return None;
         }
-        match tokio::time::timeout(std::time::Duration::from_millis(5), concurrency.clone().acquire_owned()).await {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            concurrency.clone().acquire_owned(),
+        )
+        .await
+        {
             Ok(Ok(permit)) => return Some(permit),
             Ok(Err(_)) => return None,
             Err(_) => continue,
@@ -557,7 +575,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let seen = executed.lock().clone();
-        assert!(seen.contains(&"urgent".to_string()), "foreground executed: {seen:?}");
+        assert!(
+            seen.contains(&"urgent".to_string()),
+            "foreground executed: {seen:?}"
+        );
         assert!(
             !seen.contains(&"queued-bg".to_string()),
             "queued background must still be behind the blocker: {seen:?}"
@@ -654,7 +675,10 @@ mod tests {
         scheduler.cancel_file_prefetches("victim");
         // Detector history cleared by cancellation.
         assert_eq!(scheduler.detector().get_lookahead("victim"), 1);
-        assert_eq!(scheduler.detector().try_get_lookahead("victim", 100, 100), (false, 1));
+        assert_eq!(
+            scheduler.detector().try_get_lookahead("victim", 100, 100),
+            (false, 1)
+        );
 
         for _ in 0..100 {
             if cancelled_seen.load(Ordering::Relaxed) {
@@ -662,16 +686,34 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(cancelled_seen.load(Ordering::Relaxed), "fetcher observed cancellation");
+        assert!(
+            cancelled_seen.load(Ordering::Relaxed),
+            "fetcher observed cancellation"
+        );
         scheduler.shutdown();
     }
 
     #[tokio::test]
     async fn invalid_requests_are_rejected() {
         let scheduler = PrefetchScheduler::new(2);
-        assert!(!scheduler.schedule(PrefetchRequest::new("", 0, 100, PrefetchPriority::Background)));
-        assert!(!scheduler.schedule(PrefetchRequest::new("f", -1, 100, PrefetchPriority::Background)));
-        assert!(!scheduler.schedule(PrefetchRequest::new("f", 0, 0, PrefetchPriority::Foreground)));
+        assert!(!scheduler.schedule(PrefetchRequest::new(
+            "",
+            0,
+            100,
+            PrefetchPriority::Background
+        )));
+        assert!(!scheduler.schedule(PrefetchRequest::new(
+            "f",
+            -1,
+            100,
+            PrefetchPriority::Background
+        )));
+        assert!(!scheduler.schedule(PrefetchRequest::new(
+            "f",
+            0,
+            0,
+            PrefetchPriority::Foreground
+        )));
         scheduler.shutdown();
     }
 }

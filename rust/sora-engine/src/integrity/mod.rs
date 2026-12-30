@@ -87,11 +87,9 @@ impl Default for Sha256Hasher {
 // ---------------------------------------------------------------------------
 
 fn content_hash_aad(content_hash_hex: &str) -> Result<Vec<u8>> {
-    let bytes = hex::decode(content_hash_hex).map_err(|e| {
-        SoraError::Corruption {
-            path: None,
-            message: format!("content hash is not valid hex: {e}"),
-        }
+    let bytes = hex::decode(content_hash_hex).map_err(|e| SoraError::Corruption {
+        path: None,
+        message: format!("content hash is not valid hex: {e}"),
     })?;
     if bytes.len() != 32 {
         return Err(SoraError::Corruption {
@@ -215,10 +213,10 @@ pub fn decrypt_senc(key: &[u8], content_hash_hex: &str, package: &[u8]) -> Resul
 #[cfg(windows)]
 pub fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
     use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB as DATA_BLOB,
     };
-    use windows_sys::Win32::Foundation::LocalFree;
 
     if data.is_empty() {
         return Ok(Vec::new());
@@ -275,10 +273,10 @@ pub fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(windows)]
 pub fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
     use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB as DATA_BLOB,
     };
-    use windows_sys::Win32::Foundation::LocalFree;
 
     if data.is_empty() {
         return Ok(Vec::new());
@@ -354,9 +352,8 @@ pub fn dpapi_unprotect(_data: &[u8]) -> Result<Vec<u8>> {
 pub fn get_or_create_cache_key(sealed_path: &Path) -> Result<[u8; 32]> {
     // A sealed blob that can no longer be unprotected (profile changed,
     // corrupt file) falls through to a fresh key, mirroring .NET.
-    match load_cache_key(sealed_path) {
-        Ok(Some(key)) => return Ok(key),
-        Ok(None) | Err(_) => {}
+    if let Ok(Some(key)) = load_cache_key(sealed_path) {
+        return Ok(key);
     }
     let mut key = [0u8; KEY_LEN];
     rand::thread_rng().fill_bytes(&mut key);
@@ -506,7 +503,10 @@ mod tests {
         let nonce = [7u8; NONCE_LEN];
         let fixed = encrypt_senc_with_nonce(&key, &hash, plaintext, &nonce).expect("encrypt fixed");
         assert_eq!(&fixed[4..4 + NONCE_LEN], &[7u8; NONCE_LEN]);
-        assert_eq!(decrypt_senc(&key, &hash, &fixed).expect("decrypt fixed"), plaintext);
+        assert_eq!(
+            decrypt_senc(&key, &hash, &fixed).expect("decrypt fixed"),
+            plaintext
+        );
     }
 
     #[test]

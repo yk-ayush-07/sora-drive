@@ -75,6 +75,7 @@ impl WriteAheadJournal {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
 
         let len = file.metadata()?.len();
@@ -219,11 +220,7 @@ impl WriteAheadJournal {
         if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
             let _ = std::fs::remove_file(&tmp_path);
             // Restore a handle on the untouched original journal.
-            if let Ok(mut restored) = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.path)
-            {
+            if let Ok(mut restored) = OpenOptions::new().read(true).write(true).open(&self.path) {
                 let len = restored.metadata().map(|m| m.len()).unwrap_or(0);
                 if let Ok((_, last_good, next_sequence)) = scan_frames(&mut restored, len) {
                     self.last_good_end_offset = last_good;
@@ -234,10 +231,7 @@ impl WriteAheadJournal {
             return Err(SoraError::Io(e));
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         let len = file.metadata()?.len();
         let (_entries, last_good, next_sequence) = scan_frames(&mut file, len)?;
         self.file = Some(file);
@@ -410,16 +404,23 @@ mod tests {
 
         // Simulate a crash mid-write: partial frame bytes after the tail.
         {
-            let mut file = OpenOptions::new().append(true).open(&path).expect("raw append");
-            file.write_all(&[FRAME_TYPE_DATA, 3, 0, 0]).expect("write garbage");
-            file.write_all(b"partial-payl").expect("write garbage payload");
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("raw append");
+            file.write_all(&[FRAME_TYPE_DATA, 3, 0, 0])
+                .expect("write garbage");
+            file.write_all(b"partial-payl")
+                .expect("write garbage payload");
             file.sync_all().expect("sync garbage");
         }
         assert!(std::fs::metadata(&path).expect("metadata").len() > committed_len);
 
         let mut journal = WriteAheadJournal::open(&path).expect("reopen recovers");
         assert_eq!(
-            std::fs::metadata(&path).expect("metadata after recovery").len(),
+            std::fs::metadata(&path)
+                .expect("metadata after recovery")
+                .len(),
             committed_len,
             "torn tail must be truncated to the last good frame"
         );
@@ -455,7 +456,10 @@ mod tests {
             let mut bad = build_frame(FRAME_TYPE_DATA, 2, b"evil");
             let crc_at = bad.len() - 1;
             bad[crc_at] ^= 0xFF;
-            let mut file = OpenOptions::new().append(true).open(&path).expect("raw append");
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("raw append");
             file.write_all(&bad).expect("write bad frame");
             file.sync_all().expect("sync");
         }
@@ -481,7 +485,10 @@ mod tests {
         }
         // Torn garbage tail, then recover + compact.
         {
-            let mut file = OpenOptions::new().append(true).open(&path).expect("raw append");
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("raw append");
             file.write_all(b"\x01\x09\x00").expect("garbage");
             file.sync_all().expect("sync");
         }
@@ -490,7 +497,10 @@ mod tests {
         let len_before = std::fs::metadata(&path).expect("len before").len();
         journal.compact().expect("compact");
         let len_after = std::fs::metadata(&path).expect("len after").len();
-        assert!(len_after <= len_before, "compaction must not grow the journal");
+        assert!(
+            len_after <= len_before,
+            "compaction must not grow the journal"
+        );
 
         let entries = journal.replay().expect("replay after compact");
         assert_eq!(entries.len(), 2);

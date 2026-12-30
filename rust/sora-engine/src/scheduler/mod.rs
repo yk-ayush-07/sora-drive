@@ -259,7 +259,8 @@ impl StorageScheduler {
         match temperatures.get_mut(&key) {
             Some(sample) => {
                 sample.access_count += 1;
-                sample.temperature = compute_temperature(sample.access_count, sample.last_access, now);
+                sample.temperature =
+                    compute_temperature(sample.access_count, sample.last_access, now);
                 sample.last_access = now;
                 sample.is_pinned = pinned;
             }
@@ -296,7 +297,11 @@ impl StorageScheduler {
 
     /// Temperature rule: Hot within an hour or at 10+ accesses, Warm within
     /// a day, otherwise Cold (C# `ComputeTemperature`).
-    pub fn compute_temperature(access_count: u64, last_access: SystemTime, now: SystemTime) -> FileTemperature {
+    pub fn compute_temperature(
+        access_count: u64,
+        last_access: SystemTime,
+        now: SystemTime,
+    ) -> FileTemperature {
         compute_temperature(access_count, last_access, now)
     }
 
@@ -389,14 +394,19 @@ impl StorageScheduler {
 
     /// Cold files that are neither pinned nor dirty, optionally restricted
     /// to `scope` prefixes (C# `GetColdDehydrationCandidates`); oldest first.
-    pub fn cold_dehydration_candidates(&self, scope: Option<&[PathBuf]>) -> Vec<FileTemperatureSample> {
+    pub fn cold_dehydration_candidates(
+        &self,
+        scope: Option<&[PathBuf]>,
+    ) -> Vec<FileTemperatureSample> {
         let now = SystemTime::now();
         let scope_keys: Option<Vec<String>> =
             scope.map(|paths| paths.iter().map(|p| normalize_key(p)).collect());
         let temperatures = self.temperatures.lock();
         let mut candidates: Vec<FileTemperatureSample> = temperatures
             .values()
-            .filter(|s| compute_temperature(s.access_count, s.last_access, now) == FileTemperature::Cold)
+            .filter(|s| {
+                compute_temperature(s.access_count, s.last_access, now) == FileTemperature::Cold
+            })
             .filter(|s| !s.is_pinned && !s.is_dirty)
             .filter(|s| match &scope_keys {
                 None => true,
@@ -479,7 +489,11 @@ fn classify(path: &Path, io_sample: Option<&FileIoSample>) -> WorkloadType {
     WorkloadType::General
 }
 
-fn compute_temperature(access_count: u64, last_access: SystemTime, now: SystemTime) -> FileTemperature {
+fn compute_temperature(
+    access_count: u64,
+    last_access: SystemTime,
+    now: SystemTime,
+) -> FileTemperature {
     let age = now.duration_since(last_access).unwrap_or(Duration::ZERO);
     if age <= Duration::from_secs(3600) || access_count >= 10 {
         FileTemperature::Hot
@@ -492,7 +506,10 @@ fn compute_temperature(access_count: u64, last_access: SystemTime, now: SystemTi
 
 /// Case-insensitive (Windows) normalized key for a path.
 fn normalize_key(path: &Path) -> String {
-    let text = path.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    let text = path
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
     text.to_lowercase()
 }
 
@@ -536,7 +553,8 @@ mod tests {
         );
         // Extension wins over a contradicting I/O sample.
         assert_eq!(
-            scheduler.classify_workload(Path::new("C:\\Games\\level.pak"), Some(&sample(0.0, 10, 0))),
+            scheduler
+                .classify_workload(Path::new("C:\\Games\\level.pak"), Some(&sample(0.0, 10, 0))),
             WorkloadType::Gaming
         );
     }
@@ -562,48 +580,106 @@ mod tests {
             scheduler.classify_workload(path, Some(&sample(0.9, 0, 0))),
             WorkloadType::General
         );
-        assert_eq!(scheduler.classify_workload(path, None), WorkloadType::General);
-        assert_eq!(scheduler.classify_workload(Path::new(""), None), WorkloadType::General);
+        assert_eq!(
+            scheduler.classify_workload(path, None),
+            WorkloadType::General
+        );
+        assert_eq!(
+            scheduler.classify_workload(Path::new(""), None),
+            WorkloadType::General
+        );
     }
 
     #[test]
     fn all_six_profile_tunings_match_table() {
         let balanced = StorageScheduler::tuning_for_profile(WorkloadProfile::Balanced);
         assert_eq!(balanced.chunk_tier_override, None);
-        assert_eq!((balanced.prefetch_max_window, balanced.download_concurrency, balanced.upload_concurrency), (4, 4, 4));
+        assert_eq!(
+            (
+                balanced.prefetch_max_window,
+                balanced.download_concurrency,
+                balanced.upload_concurrency
+            ),
+            (4, 4, 4)
+        );
         assert_eq!(balanced.write_mode, CacheWriteMode::WriteBack);
         assert!(!balanced.pause_background_sync && !balanced.prioritize_foreground_reads);
         assert!(balanced.protect_pinned_eviction && !balanced.offline_only);
 
         let perf = StorageScheduler::tuning_for_profile(WorkloadProfile::Performance);
         assert_eq!(perf.chunk_tier_override, Some(4 * 1024 * 1024));
-        assert_eq!((perf.prefetch_max_window, perf.download_concurrency, perf.upload_concurrency), (8, 6, 6));
+        assert_eq!(
+            (
+                perf.prefetch_max_window,
+                perf.download_concurrency,
+                perf.upload_concurrency
+            ),
+            (8, 6, 6)
+        );
         assert_eq!(perf.write_mode, CacheWriteMode::WriteBack);
-        assert!(perf.prioritize_foreground_reads && !perf.pause_background_sync && !perf.offline_only);
+        assert!(
+            perf.prioritize_foreground_reads && !perf.pause_background_sync && !perf.offline_only
+        );
 
         let gaming = StorageScheduler::tuning_for_profile(WorkloadProfile::Gaming);
         assert_eq!(gaming.chunk_tier_override, Some(4 * 1024 * 1024));
-        assert_eq!((gaming.prefetch_max_window, gaming.download_concurrency, gaming.upload_concurrency), (8, 4, 2));
+        assert_eq!(
+            (
+                gaming.prefetch_max_window,
+                gaming.download_concurrency,
+                gaming.upload_concurrency
+            ),
+            (8, 4, 2)
+        );
         assert_eq!(gaming.write_mode, CacheWriteMode::WriteThrough);
-        assert!(gaming.pause_background_sync && gaming.prioritize_foreground_reads && !gaming.offline_only);
+        assert!(
+            gaming.pause_background_sync
+                && gaming.prioritize_foreground_reads
+                && !gaming.offline_only
+        );
 
         let creator = StorageScheduler::tuning_for_profile(WorkloadProfile::Creator);
         assert_eq!(creator.chunk_tier_override, Some(4 * 1024 * 1024));
-        assert_eq!((creator.prefetch_max_window, creator.download_concurrency, creator.upload_concurrency), (6, 4, 4));
+        assert_eq!(
+            (
+                creator.prefetch_max_window,
+                creator.download_concurrency,
+                creator.upload_concurrency
+            ),
+            (6, 4, 4)
+        );
         assert_eq!(creator.write_mode, CacheWriteMode::WriteBack);
         assert!(creator.prioritize_foreground_reads && !creator.pause_background_sync);
 
         let dev = StorageScheduler::tuning_for_profile(WorkloadProfile::Developer);
         assert_eq!(dev.chunk_tier_override, Some(64 * 1024));
-        assert_eq!((dev.prefetch_max_window, dev.download_concurrency, dev.upload_concurrency), (2, 2, 2));
+        assert_eq!(
+            (
+                dev.prefetch_max_window,
+                dev.download_concurrency,
+                dev.upload_concurrency
+            ),
+            (2, 2, 2)
+        );
         assert_eq!(dev.write_mode, CacheWriteMode::WriteBack);
         assert!(!dev.protect_pinned_eviction && !dev.pause_background_sync && !dev.offline_only);
 
         let offline = StorageScheduler::tuning_for_profile(WorkloadProfile::Offline);
         assert_eq!(offline.chunk_tier_override, None);
-        assert_eq!((offline.prefetch_max_window, offline.download_concurrency, offline.upload_concurrency), (0, 0, 0));
+        assert_eq!(
+            (
+                offline.prefetch_max_window,
+                offline.download_concurrency,
+                offline.upload_concurrency
+            ),
+            (0, 0, 0)
+        );
         assert_eq!(offline.write_mode, CacheWriteMode::WriteBack);
-        assert!(offline.pause_background_sync && offline.offline_only && offline.protect_pinned_eviction);
+        assert!(
+            offline.pause_background_sync
+                && offline.offline_only
+                && offline.protect_pinned_eviction
+        );
     }
 
     #[test]
@@ -623,7 +699,10 @@ mod tests {
         let now = SystemTime::now();
         // Recent access -> Hot.
         scheduler.record_sample_at(PathBuf::from("C:\\s\\hot.txt"), now, 1, false, false);
-        assert_eq!(scheduler.get_temperature(Path::new("C:\\s\\hot.txt")), FileTemperature::Hot);
+        assert_eq!(
+            scheduler.get_temperature(Path::new("C:\\s\\hot.txt")),
+            FileTemperature::Hot
+        );
         // Frequent access long ago -> Hot (access count dominates age).
         scheduler.record_sample_at(
             PathBuf::from("C:\\s\\frequent.txt"),
@@ -632,7 +711,10 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(scheduler.get_temperature(Path::new("C:\\s\\frequent.txt")), FileTemperature::Hot);
+        assert_eq!(
+            scheduler.get_temperature(Path::new("C:\\s\\frequent.txt")),
+            FileTemperature::Hot
+        );
         // 2 hours ago, few accesses -> Warm.
         scheduler.record_sample_at(
             PathBuf::from("C:\\s\\warm.txt"),
@@ -641,7 +723,10 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(scheduler.get_temperature(Path::new("C:\\s\\warm.txt")), FileTemperature::Warm);
+        assert_eq!(
+            scheduler.get_temperature(Path::new("C:\\s\\warm.txt")),
+            FileTemperature::Warm
+        );
         // 3 days ago, few accesses -> Cold; untracked -> Cold.
         scheduler.record_sample_at(
             PathBuf::from("C:\\s\\cold.txt"),
@@ -650,8 +735,14 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(scheduler.get_temperature(Path::new("C:\\s\\cold.txt")), FileTemperature::Cold);
-        assert_eq!(scheduler.get_temperature(Path::new("C:\\s\\never.txt")), FileTemperature::Cold);
+        assert_eq!(
+            scheduler.get_temperature(Path::new("C:\\s\\cold.txt")),
+            FileTemperature::Cold
+        );
+        assert_eq!(
+            scheduler.get_temperature(Path::new("C:\\s\\never.txt")),
+            FileTemperature::Cold
+        );
     }
 
     #[test]
@@ -671,7 +762,13 @@ mod tests {
         let now = SystemTime::now();
         let old = now - Duration::from_secs(10 * 86_400);
         scheduler.record_sample_at(PathBuf::from("C:\\root\\free.txt"), old, 1, false, false);
-        scheduler.record_sample_at(PathBuf::from("C:\\root\\pinned-file.txt"), old, 1, true, false);
+        scheduler.record_sample_at(
+            PathBuf::from("C:\\root\\pinned-file.txt"),
+            old,
+            1,
+            true,
+            false,
+        );
         scheduler.record_sample_at(PathBuf::from("C:\\root\\dirty.txt"), old, 1, false, true);
         scheduler.record_sample_at(PathBuf::from("C:\\root\\hot.txt"), now, 1, false, false);
         scheduler.record_sample_at(
@@ -694,7 +791,11 @@ mod tests {
             .iter()
             .map(|c| c.file_path.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(paths, vec!["C:\\root\\free.txt".to_string()], "only the unpinned clean cold file: {paths:?}");
+        assert_eq!(
+            paths,
+            vec!["C:\\root\\free.txt".to_string()],
+            "only the unpinned clean cold file: {paths:?}"
+        );
 
         // Marking dirty removes it; marking clean brings it back.
         scheduler.mark_dirty(Path::new("C:\\root\\free.txt"));

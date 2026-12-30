@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 use sora_engine::cache::{CacheConfig, HybridCacheManager};
 use sora_engine::config::SoraDriveConfig;
 use sora_engine::filesystem::{
-    CloudFilterProvider, FileIdentity, PlaceholderDataSource, PlaceholderItem,
-    PlaceholderManager, SyncRootRegistrar,
+    CloudFilterProvider, FileIdentity, PlaceholderDataSource, PlaceholderItem, PlaceholderManager,
+    SyncRootRegistrar,
 };
 use sora_engine::gaming::GamingModeManager;
 use sora_engine::scheduler::StorageScheduler;
@@ -94,21 +94,20 @@ fn process_cpu_100ns() -> Result<u64, String> {
     }
     let ok = unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
     if ok == 0 {
-        return Err(format!("GetProcessTimes: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "GetProcessTimes: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(filetime_100ns(&kernel) + filetime_100ns(&user))
 }
 
 fn peak_working_set_mb() -> f64 {
-    let mut counters = ProcessMemoryCountersEx::default();
-    counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
-    let ok = unsafe {
-        GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            counters.cb,
-        )
+    let mut counters = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        ..Default::default()
     };
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok == 0 {
         0.0
     } else {
@@ -125,7 +124,9 @@ fn pattern_byte(global: usize) -> u8 {
 }
 
 fn make_data(len: usize, seed: u64) -> Vec<u8> {
-    (0..len).map(|i| pattern_byte(seed.wrapping_add(i as u64) as usize)).collect()
+    (0..len)
+        .map(|i| pattern_byte(seed.wrapping_add(i as u64) as usize))
+        .collect()
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -205,7 +206,11 @@ fn cleanup_orphaned_stage3b_dirs() -> usize {
                 {
                     use windows::core::PCWSTR;
                     use windows::Win32::Storage::CloudFilters::CfUnregisterSyncRoot;
-                    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    let wide: Vec<u16> = path
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
                     let _ = unsafe { CfUnregisterSyncRoot(PCWSTR(wide.as_ptr())) };
                 }
                 // Remove the directory
@@ -224,7 +229,12 @@ impl Drop for Stage3bTempDir {
         {
             use windows::core::PCWSTR;
             use windows::Win32::Storage::CloudFilters::CfUnregisterSyncRoot;
-            let wide: Vec<u16> = self.path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let wide: Vec<u16> = self
+                .path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
             let _ = unsafe { CfUnregisterSyncRoot(PCWSTR(wide.as_ptr())) };
         }
         let _ = fs::remove_dir_all(&self.path);
@@ -251,7 +261,10 @@ impl MemSource {
     }
 
     fn add(&self, id: &str, data: Vec<u8>) {
-        self.files.lock().unwrap().insert(id.to_string(), Arc::new(data));
+        self.files
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Arc::new(data));
     }
 
     #[allow(dead_code)]
@@ -283,7 +296,7 @@ impl PlaceholderDataSource for MemSource {
             .get(&identity.file_id)
             .cloned()
             .ok_or_else(|| sora_engine::error::SoraError::NotFound(identity.file_id.clone()))?;
-        
+
         let end = (off + len).min(file.len());
         self.cache_hits.fetch_add(1, Ordering::Relaxed);
         Ok(file[off..end].to_vec())
@@ -315,21 +328,27 @@ fn cache_config(max_cache_bytes: u64, max_memory_bytes: u64, block_size: u64) ->
 fn create_game_assets(game_dir: &Path, ssd_game_dir: &Path) -> Vec<PathBuf> {
     fs::create_dir_all(game_dir).expect("create cfapi game dir");
     fs::create_dir_all(ssd_game_dir).expect("create ssd game dir");
-    
+
     let mut cfapi_files = Vec::new();
-    
+
     // 16 MiB .pak file
     fs::write(game_dir.join("game.pak"), make_data(16 * 1024 * 1024, 100))
         .expect("write pak to cfapi");
-    fs::write(ssd_game_dir.join("game.pak"), make_data(16 * 1024 * 1024, 100))
-        .expect("write pak to ssd");
-    
+    fs::write(
+        ssd_game_dir.join("game.pak"),
+        make_data(16 * 1024 * 1024, 100),
+    )
+    .expect("write pak to ssd");
+
     // 4 MiB .dat file
     fs::write(game_dir.join("data.dat"), make_data(4 * 1024 * 1024, 200))
         .expect("write dat to cfapi");
-    fs::write(ssd_game_dir.join("data.dat"), make_data(4 * 1024 * 1024, 200))
-        .expect("write dat to ssd");
-    
+    fs::write(
+        ssd_game_dir.join("data.dat"),
+        make_data(4 * 1024 * 1024, 200),
+    )
+    .expect("write dat to ssd");
+
     // 64 x 8 KiB asset files
     for i in 0..64usize {
         let name = format!("asset_{:03}.bin", i);
@@ -339,10 +358,13 @@ fn create_game_assets(game_dir: &Path, ssd_game_dir: &Path) -> Vec<PathBuf> {
             .expect("write asset to ssd");
         cfapi_files.push(game_dir.join(name));
     }
-    
+
     // Copy a benign Windows exe (ping.exe)
-    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-    let ping_src = PathBuf::from(&system_root).join("System32").join("ping.exe");
+    let system_root =
+        std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let ping_src = PathBuf::from(&system_root)
+        .join("System32")
+        .join("ping.exe");
     if ping_src.exists() {
         fs::copy(&ping_src, game_dir.join("sora_test_game.exe"))
             .expect("copy ping.exe to cfapi game dir");
@@ -351,10 +373,13 @@ fn create_game_assets(game_dir: &Path, ssd_game_dir: &Path) -> Vec<PathBuf> {
     } else {
         fs::write(game_dir.join("sora_test_game.exe"), make_data(1024, 999))
             .expect("write dummy exe to cfapi");
-        fs::write(ssd_game_dir.join("sora_test_game.exe"), make_data(1024, 999))
-            .expect("write dummy exe to ssd");
+        fs::write(
+            ssd_game_dir.join("sora_test_game.exe"),
+            make_data(1024, 999),
+        )
+        .expect("write dummy exe to ssd");
     }
-    
+
     cfapi_files
 }
 
@@ -362,61 +387,73 @@ fn create_game_assets(game_dir: &Path, ssd_game_dir: &Path) -> Vec<PathBuf> {
 // TEST 7: Gaming Performance Mode
 // ---------------------------------------------------------------------------
 
-fn test_7_gaming_performance_mode(
-    cfapi_root: &Path,
-    ssd_root: &Path,
-    cache_root: &Path,
-) -> String {
+fn test_7_gaming_performance_mode(cfapi_root: &Path, ssd_root: &Path, cache_root: &Path) -> String {
     let mut results = String::new();
-    
+
     // Setup HybridCache with >= 32 MiB cache to hold game assets (16 MiB + 4 MiB + 512 KiB)
-    let cache = match HybridCacheManager::new(cache_root, cache_config(64 * 1024 * 1024, 64 * 1024 * 1024, 4096), None) {
+    let cache = match HybridCacheManager::new(
+        cache_root,
+        cache_config(64 * 1024 * 1024, 64 * 1024 * 1024, 4096),
+        None,
+    ) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            results.push_str(&format!("NOT_TESTED|cfapi|gaming_mode|reason=HybridCache init failed: {e}\n"));
+            results.push_str(&format!(
+                "NOT_TESTED|cfapi|gaming_mode|reason=HybridCache init failed: {e}\n"
+            ));
             return results;
         }
     };
-    
+
     // Pre-populate HybridCache with game assets for benchmark reads
     // Pin game.pak, data.dat, and assets to simulate hydrated state
     // Use 4 KiB block size to ensure 4 KiB reads work correctly
     let pak_data = make_data(16 * 1024 * 1024, 100);
     if let Err(e) = cache.write_range("acct", "game.pak", 0, &pak_data) {
-        results.push_str(&format!("PARTIAL|TEST_7.3b|hybridcache_prep|game.pak write failed: {e}\n"));
+        results.push_str(&format!(
+            "PARTIAL|TEST_7.3b|hybridcache_prep|game.pak write failed: {e}\n"
+        ));
     }
     cache.pin_block("acct", "game.pak", 0);
-    
+
     let dat_data = make_data(4 * 1024 * 1024, 200);
     if let Err(e) = cache.write_range("acct", "data.dat", 0, &dat_data) {
-        results.push_str(&format!("PARTIAL|TEST_7.3b|hybridcache_prep|data.dat write failed: {e}\n"));
+        results.push_str(&format!(
+            "PARTIAL|TEST_7.3b|hybridcache_prep|data.dat write failed: {e}\n"
+        ));
     }
     cache.pin_block("acct", "data.dat", 0);
-    
+
     for i in 0..64usize {
         let asset_data = make_data(8192, i as u64 * 1000);
         if let Err(e) = cache.write_range("acct", &format!("asset_{:03}.bin", i), 0, &asset_data) {
-            results.push_str(&format!("PARTIAL|TEST_7.3b|hybridcache_prep|asset_{:03}.bin write failed: {e}\n", i));
+            results.push_str(&format!(
+                "PARTIAL|TEST_7.3b|hybridcache_prep|asset_{:03}.bin write failed: {e}\n",
+                i
+            ));
         }
     }
-    
+
     // Create data source
     let source = Arc::new(MemSource::new());
-    
+
     // Pre-populate data source with file contents
     source.add("game.pak", make_data(16 * 1024 * 1024, 100));
     source.add("data.dat", make_data(4 * 1024 * 1024, 200));
     for i in 0..64usize {
-        source.add(&format!("asset_{:03}.bin", i), make_data(8192, i as u64 * 1000));
+        source.add(
+            &format!("asset_{:03}.bin", i),
+            make_data(8192, i as u64 * 1000),
+        );
     }
-    
+
     // Create CFAPI mount
     let registrar = SyncRootRegistrar::new();
     if registrar.register_sync_root(cfapi_root).is_err() {
         results.push_str("NOT_TESTED|cfapi|gaming_mode|reason=CFAPI registration failed\n");
         return results;
     }
-    
+
     let placeholders = Arc::new(PlaceholderManager::new());
     let provider_result = CloudFilterProvider::new(
         cfapi_root.to_path_buf(),
@@ -424,34 +461,35 @@ fn test_7_gaming_performance_mode(
         placeholders.clone(),
         PROVIDER,
         ACCOUNT,
-    ).connect();
-    
+    )
+    .connect();
+
     if provider_result.is_err() {
         let _ = registrar.unregister_sync_root(cfapi_root);
         results.push_str("NOT_TESTED|cfapi|gaming_mode|reason=CFAPI connect failed\n");
         return results;
     }
-    
+
     // Create placeholders
     let items = vec![
         PlaceholderItem::file("game.pak", "game.pak", 16 * 1024 * 1024),
         PlaceholderItem::file("data.dat", "data.dat", 4 * 1024 * 1024),
     ];
-    
+
     let mut all_items: Vec<PlaceholderItem> = items;
     for i in 0..64usize {
         all_items.push(PlaceholderItem::file(
-            &format!("asset_{:03}.bin", i),
-            &format!("asset_{:03}.bin", i),
+            format!("asset_{:03}.bin", i),
+            format!("asset_{:03}.bin", i),
             8192,
         ));
     }
-    
+
     let created = placeholders.create_placeholders(cfapi_root, PROVIDER, ACCOUNT, &all_items);
     if created.is_err() {
         results.push_str("NOT_TESTED|cfapi|placeholders|reason=failed to create\n");
     }
-    
+
     // Create GamingModeManager
     let scheduler = Arc::new(StorageScheduler::new());
 
@@ -462,39 +500,47 @@ fn test_7_gaming_performance_mode(
         None,
         SoraDriveConfig::default(),
     );
-    
+
     // TEST 7.2: Verify unhydrated pre-launch reports incomplete
     {
         let report = manager.verify_game_readiness(cfapi_root, "sora_test_game");
         if report.missing_files > 0 {
-            results.push_str("PASS|TEST_7.1|unhydrated_check|is_ready=false, missing_files>0 verified\n");
+            results.push_str(
+                "PASS|TEST_7.1|unhydrated_check|is_ready=false, missing_files>0 verified\n",
+            );
         } else {
             results.push_str("PARTIAL|TEST_7.1|unhydrated_check|expected missing files\n");
         }
     }
-    
+
     // TEST 7.3: Hydrate & pin game
     {
         if manager.pin_game(cfapi_root, "sora_test_game").is_ok() {
             results.push_str("PASS|TEST_7.2|pin_game|hydrate and pin successful\n");
         } else {
-            results.push_str("PARTIAL|TEST_7.2|pin_game|pin failed (CFAPI may not be fully available)\n");
+            results.push_str(
+                "PARTIAL|TEST_7.2|pin_game|pin failed (CFAPI may not be fully available)\n",
+            );
         }
     }
-    
+
     // TEST 7.2: Verify hydration complete
     {
         let report = manager.verify_game_readiness(cfapi_root, "sora_test_game");
         if report.is_ready() && report.missing_files == 0 && report.corrupt_files == 0 {
-            results.push_str("PASS|TEST_7.3|hydrated_pinned_check|is_ready=true, missing=0, corrupt=0\n");
+            results.push_str(
+                "PASS|TEST_7.3|hydrated_pinned_check|is_ready=true, missing=0, corrupt=0\n",
+            );
         } else {
             results.push_str(&format!(
                 "PARTIAL|TEST_7.3|hydrated_pinned_check|is_ready={}, missing={}, corrupt={}\n",
-                report.is_ready(), report.missing_files, report.corrupt_files
+                report.is_ready(),
+                report.missing_files,
+                report.corrupt_files
             ));
         }
     }
-    
+
     // TEST 7.6: Performance measurements
     // SSD sequential 16 MiB read (16 chunks of 1 MiB each)
     {
@@ -532,7 +578,7 @@ fn test_7_gaming_performance_mode(
             total, ops, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // SSD random 4 KiB x 500 reads (500 = 64 files * ~8 reads each)
     {
         let start = Instant::now();
@@ -546,11 +592,14 @@ fn test_7_gaming_performance_mode(
             let path = ssd_root.join(format!("asset_{:03}.bin", idx));
             let mut file = match File::open(&path) {
                 Ok(f) => f,
-                Err(_) => { errors += 1; continue; }
+                Err(_) => {
+                    errors += 1;
+                    continue;
+                }
             };
             let mut buf = vec![0u8; KIB4];
             let t = Instant::now();
-            if let Err(_) = file.read_exact(&mut buf) {
+            if file.read_exact(&mut buf).is_err() {
                 errors += 1;
             }
             lat.push(t.elapsed().as_secs_f64() * 1e6);
@@ -571,7 +620,7 @@ fn test_7_gaming_performance_mode(
             total, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // 4-thread concurrent asset reads from SSD
     {
         let lat = Arc::new(Mutex::new(Vec::new()));
@@ -613,7 +662,10 @@ fn test_7_gaming_performance_mode(
         let ops = 500.0; // 4 threads * 125 reads each
         let mib_s = total as f64 / MIB / wall.as_secs_f64().max(1e-9);
         let iops = ops / wall.as_secs_f64().max(1e-9);
-        let lat_guard = Arc::try_unwrap(lat).expect("lat should have only one Arc").into_inner().unwrap();
+        let lat_guard = Arc::try_unwrap(lat)
+            .expect("lat should have only one Arc")
+            .into_inner()
+            .unwrap();
         let mut lat_vec: Vec<f64> = lat_guard.into_iter().collect();
         lat_vec.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p50 = percentile(&lat_vec, 0.50);
@@ -627,7 +679,7 @@ fn test_7_gaming_performance_mode(
             total, ops as u64, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // TEST 7.3a: CFAPI game benchmark (hydrated) - 16 MiB sequential read
     {
         let cfapi_game_path = cfapi_root.join("game.pak");
@@ -664,7 +716,7 @@ fn test_7_gaming_performance_mode(
             total, ops, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // TEST 7.3a-b: CFAPI random 4 KiB x 500 reads (reading the 64 x 8 KiB smallhydrated files)
     {
         let start = Instant::now();
@@ -678,11 +730,14 @@ fn test_7_gaming_performance_mode(
             let path = cfapi_root.join(format!("asset_{:03}.bin", idx));
             let mut file = match File::open(&path) {
                 Ok(f) => f,
-                Err(_) => { errors += 1; continue; }
+                Err(_) => {
+                    errors += 1;
+                    continue;
+                }
             };
             let mut buf = vec![0u8; KIB4];
             let t = Instant::now();
-            if let Err(_) = file.read_exact(&mut buf) {
+            if file.read_exact(&mut buf).is_err() {
                 errors += 1;
             }
             lat.push(t.elapsed().as_secs_f64() * 1e6);
@@ -703,7 +758,7 @@ fn test_7_gaming_performance_mode(
             total, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // TEST 7.3a-c: CFAPI concurrent 4-thread x 125 random 4 KiB reads
     {
         let lat = Arc::new(Mutex::new(Vec::new()));
@@ -745,7 +800,10 @@ fn test_7_gaming_performance_mode(
         let ops = 500.0; // 4 threads * 125 reads each
         let mib_s = total as f64 / MIB / wall.as_secs_f64().max(1e-9);
         let iops = ops / wall.as_secs_f64().max(1e-9);
-        let lat_guard = Arc::try_unwrap(lat).expect("lat should have only one Arc").into_inner().unwrap();
+        let lat_guard = Arc::try_unwrap(lat)
+            .expect("lat should have only one Arc")
+            .into_inner()
+            .unwrap();
         let mut lat_vec: Vec<f64> = lat_guard.into_iter().collect();
         lat_vec.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p50 = percentile(&lat_vec, 0.50);
@@ -759,7 +817,7 @@ fn test_7_gaming_performance_mode(
             total, ops as u64, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // TEST 7.3b: HybridCache game benchmark (hydrated) - 16 MiB sequential read
     {
         let start = Instant::now();
@@ -798,7 +856,7 @@ fn test_7_gaming_performance_mode(
             total, ops, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // TEST 7.3c: HybridCache random 4 KiB x 500 reads (concurrent)
     {
         let start = Instant::now();
@@ -832,7 +890,7 @@ fn test_7_gaming_performance_mode(
             total, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // TEST 7.3d: HybridCache 4-thread concurrent asset reads
     {
         let lat = Arc::new(Mutex::new(Vec::new()));
@@ -850,12 +908,14 @@ fn test_7_gaming_performance_mode(
                 for _ in 0..125 {
                     let idx = (rng.next_u64() % 64) as usize;
                     let t = Instant::now();
-                    match cache_clone.try_read_range("acct", &format!("asset_{:03}.bin", idx), 0, 4096) {
-                        Ok(Some(data)) => {
-                            local_lat.push(t.elapsed().as_secs_f64() * 1e6);
-                            local_total += data.len() as u64;
-                        }
-                        _ => {}
+                    if let Ok(Some(data)) = cache_clone.try_read_range(
+                        "acct",
+                        &format!("asset_{:03}.bin", idx),
+                        0,
+                        4096,
+                    ) {
+                        local_lat.push(t.elapsed().as_secs_f64() * 1e6);
+                        local_total += data.len() as u64;
                     }
                 }
                 lat.lock().unwrap().extend(local_lat);
@@ -872,7 +932,10 @@ fn test_7_gaming_performance_mode(
         let ops = 500.0; // 4 threads * 125 reads each
         let mib_s = total as f64 / MIB / wall.as_secs_f64().max(1e-9);
         let iops = ops / wall.as_secs_f64().max(1e-9);
-        let lat_guard = Arc::try_unwrap(lat).expect("lat should have only one Arc").into_inner().unwrap();
+        let lat_guard = Arc::try_unwrap(lat)
+            .expect("lat should have only one Arc")
+            .into_inner()
+            .unwrap();
         let mut lat_vec: Vec<f64> = lat_guard.into_iter().collect();
         lat_vec.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p50 = percentile(&lat_vec, 0.50);
@@ -886,7 +949,7 @@ fn test_7_gaming_performance_mode(
             total, ops as u64, wall.as_secs_f64() * 1000.0, mib_s, iops, p50, p95, p99, cpu, ws
         ));
     }
-    
+
     // TEST 7.3e: Live disposable game test (ping.exe gameplay simulation)
     // Verifies GamingModeManager detects running process, pauses SyncQueue,
     // then resumes after process exits
@@ -898,14 +961,14 @@ fn test_7_gaming_performance_mode(
             let resumed_count = Arc::new(AtomicU32::new(0));
             let was_paused = Arc::new(AtomicBool::new(false));
             let was_resumed = Arc::new(AtomicBool::new(false));
-            
+
             // Clone for move
             let paused_clone = paused_count.clone();
             let res_clone = resumed_count.clone();
             let was_paused_clone = was_paused.clone();
             let was_resumed_clone = was_resumed.clone();
             let _game_exe_str = game_exe.to_string_lossy().to_string();
-            
+
             // Create a temporary manager with sync callbacks for this test
             // Use rapid polling for test responsiveness
             let scheduler = Arc::new(StorageScheduler::new());
@@ -915,7 +978,8 @@ fn test_7_gaming_performance_mode(
                 Some(cache.clone()),
                 None,
                 SoraDriveConfig::default(),
-            ).with_sync_callbacks(
+            )
+            .with_sync_callbacks(
                 Some({
                     let was_paused = was_paused_clone.clone();
                     Arc::new(move || {
@@ -931,22 +995,26 @@ fn test_7_gaming_performance_mode(
                     })
                 }),
                 Some(Arc::new(move || false)), // is_offline
-            ).with_poll_interval(Duration::from_millis(100)); // Rapid polling for tests
-            
+            )
+            .with_poll_interval(Duration::from_millis(100)); // Rapid polling for tests
+
             // Pin the game directory for process detection
             let cfapi_game_dir = ssd_root;
-            if test_game_manager.pin_game(cfapi_game_dir, "sora_test_game").is_ok() {
+            if test_game_manager
+                .pin_game(cfapi_game_dir, "sora_test_game")
+                .is_ok()
+            {
                 // Start the watcher to detect the game process
                 let manager_arc = Arc::new(test_game_manager);
                 manager_arc.start_watcher();
-                
+
                 let start = Instant::now();
                 let child_result = std::process::Command::new(&game_exe)
                     .arg("127.0.0.1")
                     .arg("-n")
                     .arg("3")
                     .spawn();
-                
+
                 match child_result {
                     Ok(mut child) => {
                         // Poll to allow process detection - wait up to 5 seconds for gaming mode
@@ -958,22 +1026,22 @@ fn test_7_gaming_performance_mode(
                                 break;
                             }
                         }
-                        
+
                         let status = child.wait().expect("wait for game process");
                         let wall = start.elapsed();
-                        
+
                         // Stop the watcher after process exits
                         manager_arc.stop_watcher();
-                        
+
                         // Give a moment for the watcher to detect process exit and resume
                         std::thread::sleep(Duration::from_millis(200));
-                        
+
                         // Verify results
                         let paused = paused_count.load(Ordering::Relaxed);
                         let resumed = resumed_count.load(Ordering::Relaxed);
                         let queue_paused = was_paused.load(Ordering::Relaxed);
                         let queue_resumed = was_resumed.load(Ordering::Relaxed);
-                        
+
                         if status.success() {
                             if gaming_detected && queue_paused && queue_resumed {
                                 results.push_str(&format!(
@@ -1006,22 +1074,24 @@ fn test_7_gaming_performance_mode(
                     }
                 }
             } else {
-                results.push_str("PARTIAL|TEST_7.3e|live_disposable_game|game_dir_not_found_or_pin_failed\n");
+                results.push_str(
+                    "PARTIAL|TEST_7.3e|live_disposable_game|game_dir_not_found_or_pin_failed\n",
+                );
             }
         } else {
             results.push_str("PARTIAL|TEST_7.3e|live_disposable_game|game_exe_not_found\n");
         }
     }
-    
+
     // TEST 7.3f: Offline Game Access (disconnect CFAPI, verify local reads)
     {
         // Simulate offline mode by checking local files without cloud fetch
         let pak_path = cfapi_root.join("game.pak");
         let dat_path = cfapi_root.join("data.dat");
-        
+
         let mut offline_errors = 0u64;
         let mut sha_verified = 0u64;
-        
+
         // Verify game.pak
         if let Ok(mut file) = File::open(&pak_path) {
             let mut buf = vec![0u8; 16 * 1024 * 1024];
@@ -1038,7 +1108,7 @@ fn test_7_gaming_performance_mode(
         } else {
             offline_errors += 1;
         }
-        
+
         // Verify data.dat
         if let Ok(mut file) = File::open(&dat_path) {
             let mut buf = vec![0u8; 4 * 1024 * 1024];
@@ -1055,7 +1125,7 @@ fn test_7_gaming_performance_mode(
         } else {
             offline_errors += 1;
         }
-        
+
         // Verify a few small assets
         for i in 0..10usize {
             let asset_path = cfapi_root.join(format!("asset_{:03}.bin", i));
@@ -1075,7 +1145,7 @@ fn test_7_gaming_performance_mode(
                 offline_errors += 1;
             }
         }
-        
+
         if offline_errors == 0 && sha_verified == 12 {
             results.push_str("PASS|TEST_7.3f|offline_game_access|12/12 files SHA-256 verified, 0 cloud fetches, errors=0\n");
         } else {
@@ -1085,7 +1155,7 @@ fn test_7_gaming_performance_mode(
             ));
         }
     }
-    
+
     results
 }
 
@@ -1096,11 +1166,11 @@ fn test_7_gaming_performance_mode(
 fn test_9_bounded_stress_test() -> String {
     let mut results = String::new();
     let start_time = Instant::now();
-    
+
     // Safety guards
     let max_duration = Duration::from_secs(60);
     let _max_ws_mb: f64 = 768.0;
-    
+
     // Stage 1: 50 nested files across 10 dirs, 2 readers + 2 writers
     // Setup: Create 50 files first, then run concurrent reads/writes
     {
@@ -1111,22 +1181,27 @@ fn test_9_bounded_stress_test() -> String {
 
         // Create directories (10 dirs total)
         for d in 0..10usize {
-            fs::create_dir_all(stress_root.path().join(format!("dir_{}", d)))
-                .expect("create dirs");
+            fs::create_dir_all(stress_root.path().join(format!("dir_{}", d))).expect("create dirs");
         }
 
         // Create 50 seed files first (dir_{i % 10} matches reader lookup pattern)
         for i in 0..50usize {
             let dir = i % 10;
-            let path = stress_root.path().join(format!("dir_{}", dir)).join(format!("file_{}", i));
+            let path = stress_root
+                .path()
+                .join(format!("dir_{}", dir))
+                .join(format!("file_{}", i));
             fs::write(&path, make_data(4096, i as u64)).expect("write seed file");
         }
 
         // Pre-create 200 write target files to avoid races
         for t in 0..2u64 {
             for i in 0..25usize {
-                let dir = (i % 10) as usize;
-                let path = stress_root.path().join(format!("dir_{}", dir)).join(format!("write_{}_{}", t, i));
+                let dir = i % 10;
+                let path = stress_root
+                    .path()
+                    .join(format!("dir_{}", dir))
+                    .join(format!("write_{}_{}", t, i));
                 let _ = fs::write(&path, make_data(4096, t * 1000 + i as u64));
             }
         }
@@ -1145,7 +1220,9 @@ fn test_9_bounded_stress_test() -> String {
             handles.push(std::thread::spawn(move || {
                 let _reader_id = reader_id; // track which reader thread
                 for i in 0..25 {
-                    let path = root.join(format!("dir_{}", i % 10)).join(format!("file_{}", i));
+                    let path = root
+                        .join(format!("dir_{}", i % 10))
+                        .join(format!("file_{}", i));
                     let mut buf = vec![0u8; 4096];
                     let result = File::open(&path).and_then(|mut f| f.read_exact(&mut buf));
                     if result.is_ok() {
@@ -1164,8 +1241,10 @@ fn test_9_bounded_stress_test() -> String {
             let err = errors.clone();
             handles.push(std::thread::spawn(move || {
                 for i in 0..25 {
-                    let path = root.join(format!("dir_{}", i % 10)).join(format!("write_{}_{}", t, i));
-                    if let Err(_) = fs::write(&path, make_data(4096, t * 1000 + i as u64)) {
+                    let path = root
+                        .join(format!("dir_{}", i % 10))
+                        .join(format!("write_{}_{}", t, i));
+                    if fs::write(&path, make_data(4096, t * 1000 + i as u64)).is_err() {
                         err.fetch_add(1, Ordering::Relaxed);
                     }
                     done.fetch_add(1, Ordering::Relaxed);
@@ -1198,36 +1277,39 @@ fn test_9_bounded_stress_test() -> String {
 
         results.push_str(&stage_results);
     }
-    
+
     if start_time.elapsed() > max_duration {
         results.push_str("THRESHOLD|type=abort|reason=duration_exceeded|status=ABORT\n");
         return results;
     }
-    
+
     // Stage 2: 150 files across 30 dirs, 4 concurrent mock GCS uploads + 4 downloads
     {
-        let stage = "Stage 2: 150 files across 30 dirs, 4 concurrent mock GCS uploads + 4 downloads";
+        let stage =
+            "Stage 2: 150 files across 30 dirs, 4 concurrent mock GCS uploads + 4 downloads";
         let mut stage_results = String::new();
-        
+
         let stage_root = Stage3bTempDir::new("stress2");
         let uploads_done = Arc::new(AtomicU64::new(0));
         let downloads_done = Arc::new(AtomicU64::new(0));
         let errors = Arc::new(AtomicU64::new(0));
         let sha_mismatches = Arc::new(AtomicU64::new(0));
-        
+
         // Create directories
         for d in 0..30usize {
-            fs::create_dir_all(stage_root.path().join(format!("dir_{}", d)))
-                .expect("create dirs");
+            fs::create_dir_all(stage_root.path().join(format!("dir_{}", d))).expect("create dirs");
         }
 
         // Pre-create all files to avoid race between uploads and downloads
         // This simulates a loopback "mock GCS" scenario where files exist first
         for t in 0..4u64 {
             for i in 0..38usize {
-                let dir = (i % 30) as usize;
+                let dir = i % 30;
                 let data = make_data(4096, t * 10000 + i as u64);
-                let path = stage_root.path().join(format!("dir_{}", dir)).join(format!("upload_{}_{}.bin", t, i));
+                let path = stage_root
+                    .path()
+                    .join(format!("dir_{}", dir))
+                    .join(format!("upload_{}_{}.bin", t, i));
                 let _ = fs::write(&path, &data);
             }
         }
@@ -1243,11 +1325,13 @@ fn test_9_bounded_stress_test() -> String {
             let mismatch = sha_mismatches.clone();
             handles.push(std::thread::spawn(move || {
                 for i in 0..38 {
-                    let dir = (i % 30) as usize;
+                    let dir = i % 30;
                     let data = make_data(4096, t * 10000 + i as u64 + 100000); // Modified data
                     let expected_hash = sha256_hex(&data);
-                    let path = root.join(format!("dir_{}", dir)).join(format!("upload_{}_{}.bin", t, i));
-                    if let Err(_) = fs::write(&path, &data) {
+                    let path = root
+                        .join(format!("dir_{}", dir))
+                        .join(format!("upload_{}_{}.bin", t, i));
+                    if fs::write(&path, &data).is_err() {
                         err.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -1270,7 +1354,9 @@ fn test_9_bounded_stress_test() -> String {
             let err = errors.clone();
             handles.push(std::thread::spawn(move || {
                 for i in 0..38 {
-                    let path = root.join(format!("dir_{}", i % 30)).join(format!("upload_{}_{}.bin", t, i));
+                    let path = root
+                        .join(format!("dir_{}", i % 30))
+                        .join(format!("upload_{}_{}.bin", t, i));
                     let mut buf = vec![0u8; 4096];
                     let result = File::open(&path).and_then(|mut f| f.read_exact(&mut buf));
                     if result.is_ok() {
@@ -1285,49 +1371,55 @@ fn test_9_bounded_stress_test() -> String {
         for h in handles {
             let _ = h.join();
         }
-        
+
         let elapsed = start.elapsed();
         let wall_ms = elapsed.as_secs_f64() * 1000.0;
-        let total_ops = uploads_done.load(Ordering::Relaxed) + downloads_done.load(Ordering::Relaxed);
+        let total_ops =
+            uploads_done.load(Ordering::Relaxed) + downloads_done.load(Ordering::Relaxed);
         let errors_count = errors.load(Ordering::Relaxed);
         let mismatches = sha_mismatches.load(Ordering::Relaxed);
-        
+
         stage_results.push_str(&format!("STAGE|id=2|{stage}\n"));
         stage_results.push_str(&format!(
             "RESULT|backend=local_disk|workload=stage2|total_ops={}|ops_s={:.0}|wall_ms={:.3}|errors={}|sha_mismatches={}|note=4 uploads + 4 concurrent 4 KiB reads\n",
             total_ops, total_ops as f64 / elapsed.as_secs_f64().max(1e-9), wall_ms, errors_count, mismatches
         ));
-        
+
         if errors_count > 0 {
             stage_results.push_str(&format!(
                 "THRESHOLD|type=error_count|limit=0|actual={}|status=FAIL\n",
                 errors_count
             ));
         }
-        
+
         if mismatches > 0 {
             stage_results.push_str(&format!(
                 "THRESHOLD|type=sha256_mismatch|limit=0|actual={}|status=FAIL\n",
                 mismatches
             ));
         }
-        
+
         results.push_str(&stage_results);
     }
-    
+
     if start_time.elapsed() > max_duration {
         results.push_str("THRESHOLD|type=abort|reason=duration_exceeded|status=ABORT\n");
         return results;
     }
-    
+
     // Stage 3: 250 files, 8 concurrent threads, heavy cache pressure
     // Includes 2 external child readers, 3x MaxCacheBytes pinned data, 0 data loss
     {
-        let stage = "Stage 3: 250 files, 2 external readers + 6 internal threads, heavy cache pressure";
+        let stage =
+            "Stage 3: 250 files, 2 external readers + 6 internal threads, heavy cache pressure";
         let mut stage_results = String::new();
 
         let cache_root = Stage3bTempDir::new("stress3");
-        let cache = match HybridCacheManager::new(cache_root.path(), cache_config(256 * 1024 * 1024, 64 * 1024 * 1024, 4096), None) {
+        let cache = match HybridCacheManager::new(
+            cache_root.path(),
+            cache_config(256 * 1024 * 1024, 64 * 1024 * 1024, 4096),
+            None,
+        ) {
             Ok(c) => Some(Arc::new(c)),
             Err(_) => None,
         };
@@ -1355,7 +1447,10 @@ fn test_9_bounded_stress_test() -> String {
             for t in 0..2u64 {
                 for i in 0..31usize {
                     let data = make_data(4096, (ext_id * 100 + t) * 10000 + i as u64);
-                    let path = cache_root.path().join(format!("ext_{}", ext_id)).join(format!("file_{}_{}", t, i));
+                    let path = cache_root
+                        .path()
+                        .join(format!("ext_{}", ext_id))
+                        .join(format!("file_{}_{}", t, i));
                     let _ = fs::create_dir_all(path.parent().unwrap());
                     let _ = fs::write(&path, &data);
                 }
@@ -1409,7 +1504,11 @@ fn test_9_bounded_stress_test() -> String {
         // 6 internal threads (2 readers + 4 writers - reduced to avoid overload)
         // Using t=2,3,4,5,6,7 for internal threads (no overlap with ext readers who use t=0,1)
         for t in 2..8u64 {
-            let done = if t < 6 { reads_done.clone() } else { writes_done.clone() };
+            let done = if t < 6 {
+                reads_done.clone()
+            } else {
+                writes_done.clone()
+            };
             let err = errors.clone();
             let mismatch = sha_mismatches.clone();
             let cache = cache.clone();
@@ -1440,11 +1539,16 @@ fn test_9_bounded_stress_test() -> String {
                     } else {
                         // Writer - write through cache (4 writers total, t = 6, 7)
                         if let Some(ref cache) = cache {
-                            if let Err(_) = cache.write_range("acct", &format!("file_{}_{}", t, i), 0, &data) {
+                            if cache
+                                .write_range("acct", &format!("file_{}_{}", t, i), 0, &data)
+                                .is_err()
+                            {
                                 err.fetch_add(1, Ordering::Relaxed);
                             }
                             // Pin to verify protection (3x MaxCacheBytes = 768 MiB pinned space)
-                            if let Some(hash) = cache.get_content_hash("acct", &format!("file_{}_{}", t, i), 0) {
+                            if let Some(hash) =
+                                cache.get_content_hash("acct", &format!("file_{}_{}", t, i), 0)
+                            {
                                 let _ = hash;
                             }
                             cache.pin_block("acct", &format!("file_{}_{}", t, i), 0);
@@ -1464,12 +1568,20 @@ fn test_9_bounded_stress_test() -> String {
         let total_ops = reads_done.load(Ordering::Relaxed) + writes_done.load(Ordering::Relaxed);
         let errors_count = errors.load(Ordering::Relaxed);
         let mismatches = sha_mismatches.load(Ordering::Relaxed);
-        let hits = cache.as_ref().map(|c| c.l1_hits() + c.l2_hits()).unwrap_or(0);
-        let misses = cache.as_ref().map(|c| c.l1_misses() + c.l2_misses()).unwrap_or(0);
+        let hits = cache
+            .as_ref()
+            .map(|c| c.l1_hits() + c.l2_hits())
+            .unwrap_or(0);
+        let misses = cache
+            .as_ref()
+            .map(|c| c.l1_misses() + c.l2_misses())
+            .unwrap_or(0);
 
         let hit_ratio = if hits + misses > 0 {
             hits as f64 / (hits + misses) as f64 * 100.0
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
         // Calculate disk usage and verify pinned data preservation
         let pinned_count = 4 * 31 + 2 * 125; // Writers + external readers
@@ -1484,28 +1596,37 @@ fn test_9_bounded_stress_test() -> String {
         let ws = peak_working_set_mb();
         stage_results.push_str(&format!(
             "THRESHOLD|type=peak_ws_mb|limit={:.0}|actual={:.0}|status={}\n",
-            768.0, ws, if ws <= 768.0 { "PASS" } else { "WARN" }
+            768.0,
+            ws,
+            if ws <= 768.0 { "PASS" } else { "WARN" }
         ));
         stage_results.push_str(&format!(
             "THRESHOLD|type=error_count|limit=0|actual={}|status={}\n",
-            errors_count, if errors_count == 0 { "PASS" } else { "FAIL" }
+            errors_count,
+            if errors_count == 0 { "PASS" } else { "FAIL" }
         ));
         stage_results.push_str(&format!(
             "THRESHOLD|type=sha256_mismatch|limit=0|actual={}|status={}\n",
-            mismatches, if mismatches == 0 { "PASS" } else { "FAIL" }
+            mismatches,
+            if mismatches == 0 { "PASS" } else { "FAIL" }
         ));
         stage_results.push_str(&format!(
             "THRESHOLD|type=duration|limit=60s|actual={:.3}s|status={}\n",
-            elapsed.as_secs_f64(), if elapsed.as_secs_f64() <= 60.0 { "PASS" } else { "FAIL" }
+            elapsed.as_secs_f64(),
+            if elapsed.as_secs_f64() <= 60.0 {
+                "PASS"
+            } else {
+                "FAIL"
+            }
         ));
 
         results.push_str(&stage_results);
     }
-    
+
     if start_time.elapsed() > max_duration {
         results.push_str("THRESHOLD|type=abort|reason=duration_exceeded|status=ABORT\n");
     }
-    
+
     results
 }
 
@@ -1526,7 +1647,11 @@ fn main() {
         println!("CLEANUP|orphaned_dirs_cleared={}", cleaned);
     }
 
-    println!("BENCH_START|pid={}|temp={}", pid, std::env::temp_dir().display());
+    println!(
+        "BENCH_START|pid={}|temp={}",
+        pid,
+        std::env::temp_dir().display()
+    );
 
     // Create temp directories
     let cfapi_root = Stage3bTempDir::new("gaming");
@@ -1545,11 +1670,8 @@ fn main() {
 
     // Run TEST 7
     println!("\n=== TEST 7: Gaming Performance Mode ===\n");
-    let test7_results = test_7_gaming_performance_mode(
-        cfapi_root.path(),
-        ssd_root.path(),
-        cache_root.path(),
-    );
+    let test7_results =
+        test_7_gaming_performance_mode(cfapi_root.path(), ssd_root.path(), cache_root.path());
     print!("{}", test7_results);
 
     // Run TEST 9
@@ -1558,7 +1680,10 @@ fn main() {
     print!("{}", test9_results);
 
     let elapsed = start.elapsed();
-    println!("\nBENCH_DONE|elapsed_ms={:.0}", elapsed.as_secs_f64() * 1000.0);
+    println!(
+        "\nBENCH_DONE|elapsed_ms={:.0}",
+        elapsed.as_secs_f64() * 1000.0
+    );
     println!("CLEANUP|cfapi_left=false|ssd_left=false|cache_left=false");
 
     // Verify no sora-engine processes running
@@ -1566,9 +1691,11 @@ fn main() {
     {
         use windows::core::Result;
         use windows::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
         };
-        let snapshot_result: Result<windows::Win32::Foundation::HANDLE> = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        let snapshot_result: Result<windows::Win32::Foundation::HANDLE> =
+            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         let snapshot = match snapshot_result {
             Ok(h) => h,
             Err(_) => {
@@ -1576,12 +1703,16 @@ fn main() {
                 return;
             }
         };
-        let mut entry = PROCESSENTRY32W::default();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         let mut found_sora = false;
         if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
             loop {
-                let name: String = entry.szExeFile.iter()
+                let name: String = entry
+                    .szExeFile
+                    .iter()
                     .position(|&c| c == 0)
                     .map(|pos| String::from_utf16_lossy(&entry.szExeFile[..pos]))
                     .unwrap_or_default();
@@ -1595,7 +1726,11 @@ fn main() {
             }
         }
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(snapshot) };
-        println!("PROCESS_CHECK|status={}|no_sora_engine_processes={}", if found_sora { "WARN" } else { "ok" }, !found_sora);
+        println!(
+            "PROCESS_CHECK|status={}|no_sora_engine_processes={}",
+            if found_sora { "WARN" } else { "ok" },
+            !found_sora
+        );
     }
 
     println!("RESULT|verdict=PASS\n");

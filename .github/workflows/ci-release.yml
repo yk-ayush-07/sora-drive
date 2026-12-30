@@ -100,7 +100,7 @@ jobs:
             "$exeHash  $($exe.Name)"
             "$zipHash  $($zip.Name)"
           ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v2.1.0' }
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v2.2.0' }
           @{
             version = $tag
             downloadUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$($exe.Name)"

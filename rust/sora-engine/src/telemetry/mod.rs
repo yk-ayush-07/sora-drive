@@ -24,7 +24,11 @@ pub fn percentile(samples: &[f64], p: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
-    let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+    let p = if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = sorted.len() as f64;
@@ -193,11 +197,7 @@ impl MetricsCollector {
     }
 
     pub fn set_network_latency_ms(&self, ms: f64) {
-        self.context.lock().network_latency_ms = if ms.is_finite() && ms >= 0.0 {
-            ms
-        } else {
-            0.0
-        };
+        self.context.lock().network_latency_ms = if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 };
     }
 
     pub fn set_background_sync_status(&self, status: impl Into<String>) {
@@ -245,7 +245,8 @@ impl MetricsCollector {
     }
 
     pub fn record_cloud_download(&self, bytes: u64) {
-        self.cloud_download_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.cloud_download_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn record_cloud_upload(&self, bytes: u64) {
@@ -314,7 +315,8 @@ impl MetricsCollector {
     }
 
     pub fn add_pending_write_back_bytes(&self, bytes: u64) {
-        self.pending_write_back_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.pending_write_back_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn sub_pending_write_back_bytes(&self, bytes: u64) {

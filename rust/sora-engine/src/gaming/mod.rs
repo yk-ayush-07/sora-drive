@@ -221,7 +221,10 @@ impl GamingModeManager {
     }
 
     pub fn pinned_games(&self) -> Vec<PinnedGameEntry> {
-        self.pinned_games.iter().map(|r| r.value().clone()).collect()
+        self.pinned_games
+            .iter()
+            .map(|r| r.value().clone())
+            .collect()
     }
 
     pub fn pinned_game_count(&self) -> usize {
@@ -262,8 +265,7 @@ impl GamingModeManager {
             full_folder.to_string_lossy().into_owned(),
             game_name.to_string(),
         );
-        self.pinned_games
-            .insert(pin_key(&full_folder), entry);
+        self.pinned_games.insert(pin_key(&full_folder), entry);
         self.pinned_game_folders
             .lock()
             .insert(pin_key(&full_folder));
@@ -345,8 +347,7 @@ impl GamingModeManager {
         let min_free = self.config.lock().min_free_disk_space_bytes as i64;
         report.available_free_bytes = available;
         report.required_bytes = report.total_bytes;
-        report.sufficient_disk_space =
-            available >= report.total_bytes.saturating_add(min_free);
+        report.sufficient_disk_space = available >= report.total_bytes.saturating_add(min_free);
         report.last_verified_utc = now_rfc3339_utc();
         report
     }
@@ -414,9 +415,7 @@ impl GamingModeManager {
                         // Interruptible sleep: stop_watcher joins promptly.
                         let step = Duration::from_millis(10);
                         let mut remaining = poll;
-                        while remaining > Duration::ZERO
-                            && !stop.load(Ordering::Relaxed)
-                        {
+                        while remaining > Duration::ZERO && !stop.load(Ordering::Relaxed) {
                             let nap = remaining.min(step);
                             std::thread::sleep(nap);
                             remaining -= nap;
@@ -523,9 +522,7 @@ impl GamingModeManager {
             return;
         }
         self.register_game_processes(folder, game_name);
-        self.pinned_game_folders
-            .lock()
-            .insert(pin_key(folder));
+        self.pinned_game_folders.lock().insert(pin_key(folder));
         // Keep the in-memory map in sync for pinned_games()/is_pinned_game().
         self.pinned_games.insert(
             pin_key(folder),
@@ -579,8 +576,11 @@ impl GamingModeManager {
     }
 
     fn persist_pinned_games(&self) {
-        let games: Vec<PinnedGameEntry> =
-            self.pinned_games.iter().map(|r| r.value().clone()).collect();
+        let games: Vec<PinnedGameEntry> = self
+            .pinned_games
+            .iter()
+            .map(|r| r.value().clone())
+            .collect();
         self.config.lock().pinned_games = games;
         if let Some(path) = &self.config_path {
             let snapshot = self.config.lock().clone();
@@ -691,8 +691,10 @@ fn enumerate_processes_windows() -> Vec<String> {
         Err(_) => return Vec::new(),
     };
     let mut names = Vec::new();
-    let mut entry = PROCESSENTRY32W::default();
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
     if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
         loop {
             let end = entry
@@ -798,9 +800,7 @@ mod tests {
         let (manager, _paused, _resumed, _offline) = test_manager(scheduler.clone());
 
         assert_eq!(manager.pinned_game_count(), 0);
-        manager
-            .pin_game(&game_dir, "CoolGame")
-            .expect("pin_game");
+        manager.pin_game(&game_dir, "CoolGame").expect("pin_game");
         assert_eq!(manager.pinned_game_count(), 1);
         assert!(manager.is_pinned_game(&game_dir));
         assert!(
@@ -937,14 +937,22 @@ mod tests {
         let root = unique_temp_dir("live-ping");
         let system_root = std::env::var_os("SystemRoot")
             .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-        let ping_src = PathBuf::from(&system_root).join("System32").join("ping.exe");
-        assert!(ping_src.exists(), "ping.exe source missing: {}", ping_src.display());
+        let ping_src = PathBuf::from(&system_root)
+            .join("System32")
+            .join("ping.exe");
+        assert!(
+            ping_src.exists(),
+            "ping.exe source missing: {}",
+            ping_src.display()
+        );
         let game_exe = root.join("SoraPingGame.exe");
         std::fs::copy(&ping_src, &game_exe).expect("copy ping.exe");
 
         let scheduler = Arc::new(StorageScheduler::new());
         let (manager, paused, resumed, _offline) = test_manager(scheduler.clone());
-        manager.pin_game(&root, "SoraPingGame").expect("pin game dir");
+        manager
+            .pin_game(&root, "SoraPingGame")
+            .expect("pin game dir");
 
         manager.start_watcher();
 
@@ -956,9 +964,7 @@ mod tests {
             .expect("spawn disposable ping copy");
         let pid = child.id();
 
-        let detected = wait_until(Duration::from_secs(15), || {
-            manager.is_gaming_mode_active()
-        });
+        let detected = wait_until(Duration::from_secs(15), || manager.is_gaming_mode_active());
         assert!(
             detected,
             "watcher must detect SoraPingGame.exe (pid {pid}); active_profile={:?}",
@@ -977,9 +983,7 @@ mod tests {
         child.kill().expect("kill disposable ping");
         let _ = child.wait();
 
-        let restored = wait_until(Duration::from_secs(15), || {
-            !manager.is_gaming_mode_active()
-        });
+        let restored = wait_until(Duration::from_secs(15), || !manager.is_gaming_mode_active());
         assert!(restored, "watcher must restore after process exit");
         assert_eq!(scheduler.active_profile(), WorkloadProfile::Balanced);
         assert!(

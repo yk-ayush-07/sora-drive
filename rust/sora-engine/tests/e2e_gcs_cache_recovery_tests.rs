@@ -302,7 +302,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-async fn write_http_response(stream: &mut TcpStream, response: MockResponse) -> std::io::Result<()> {
+async fn write_http_response(
+    stream: &mut TcpStream,
+    response: MockResponse,
+) -> std::io::Result<()> {
     let reason = match response.status {
         200 => "OK",
         201 => "Created",
@@ -537,18 +540,17 @@ fn handle_request(
             let session = guard.sessions.get_mut(&session_id).unwrap();
             session.committed.truncate(keep);
             guard.resume_offsets.push(keep as u64);
-            return Some(MockResponse::new(308, Vec::new()).header(
-                "Range",
-                format!("bytes=0-{}", keep - 1),
-            ));
+            return Some(
+                MockResponse::new(308, Vec::new()).header("Range", format!("bytes=0-{}", keep - 1)),
+            );
         }
         if committed_after as u64 >= session_total {
             return Some(finish_resumable(&session_id, &mut guard));
         }
-        Some(MockResponse::new(308, Vec::new()).header(
-            "Range",
-            format!("bytes=0-{}", committed_after - 1),
-        ))
+        Some(
+            MockResponse::new(308, Vec::new())
+                .header("Range", format!("bytes=0-{}", committed_after - 1)),
+        )
     }
     // ---- resumable initiation POST ------------------------------------
     else if request.method == "POST"
@@ -639,12 +641,10 @@ fn handle_request(
             if start > end || start >= data.len() {
                 return Some(MockResponse::new(416, Vec::new()));
             }
-            return Some(
-                MockResponse::new(206, data[start..=end].to_vec()).header(
-                    "Content-Range",
-                    format!("bytes {start}-{end}/{}", data.len()),
-                ),
-            );
+            return Some(MockResponse::new(206, data[start..=end].to_vec()).header(
+                "Content-Range",
+                format!("bytes {start}-{end}/{}", data.len()),
+            ));
         }
         Some(MockResponse::new(200, data))
     } else {
@@ -789,6 +789,7 @@ fn cache_config(max_cache_bytes: u64, max_memory_bytes: u64, block_size: u64) ->
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_through_cache(
     client: &GcsStorageClient,
     cache: &HybridCacheManager,
@@ -983,8 +984,11 @@ async fn t3_large_transfer_timing_throughput_and_api_request_count() {
     let api_requests = state.requests.len();
     let upload_mib_s = SIZE as f64 / 1024.0 / 1024.0 / upload_elapsed.as_secs_f64();
     let download_mib_s = SIZE as f64 / 1024.0 / 1024.0 / download_elapsed.as_secs_f64();
-    assert!(SIZE >= 8 * 1024 * 1024);
-    assert!(api_requests < 40, "chunked transfer must not explode request count");
+    const { assert!(SIZE >= 8 * 1024 * 1024) };
+    assert!(
+        api_requests < 40,
+        "chunked transfer must not explode request count"
+    );
     println!(
         "TEST3 large-transfer: size=8.00 MiB, upload={:.2} MiB/s, download={:.2} MiB/s, api_requests={} (upload_requests=9, download_requests=8) PASS",
         upload_mib_s, download_mib_s, api_requests
@@ -1026,7 +1030,11 @@ async fn t3_generation_conflict_412_preserves_newer_object() {
     assert_eq!(second.generation.as_deref(), Some("2"));
 
     let stale = client
-        .update_with_generation("conflict.bin", b"silent-overwrite".to_vec(), Some(&generation))
+        .update_with_generation(
+            "conflict.bin",
+            b"silent-overwrite".to_vec(),
+            Some(&generation),
+        )
         .await;
     assert!(matches!(stale, Err(SoraError::PreconditionFailed { .. })));
     let state = mock.state();
@@ -1035,7 +1043,9 @@ async fn t3_generation_conflict_412_preserves_newer_object() {
         "the newer object must be preserved byte-for-byte"
     );
     assert_eq!(state.objects["conflict.bin"].generation, 2);
-    println!("TEST3 generation-conflict: stale write got 412, newer generation-2 object preserved PASS");
+    println!(
+        "TEST3 generation-conflict: stale write got 412, newer generation-2 object preserved PASS"
+    );
 }
 
 #[tokio::test]
@@ -1071,7 +1081,10 @@ async fn t3_backoff_retries_429_500_503_and_tcp_reset_reconnect() {
         .expect("connection reset must be retried and succeed");
     assert_eq!(reset.generation.as_deref(), Some("1"));
     let state = mock.state();
-    assert_eq!(state.tcp_resets, 1, "the injected TCP drop must be observed");
+    assert_eq!(
+        state.tcp_resets, 1,
+        "the injected TCP drop must be observed"
+    );
     assert_eq!(state.objects["reset.bin"].data, b"after-reset");
     println!(
         "TEST3 retry: 429/500/503 attempts={} elapsed={:?}, tcp_resets={} reconnect=PASS",
@@ -1101,16 +1114,33 @@ async fn t4_cold_fetch_then_warm_read_makes_zero_cloud_requests() {
     .unwrap();
 
     let cold = read_through_cache(
-        &client, &cache, "acct", "warm.bin", "warm.bin", &generation, 0, size,
+        &client,
+        &cache,
+        "acct",
+        "warm.bin",
+        "warm.bin",
+        &generation,
+        0,
+        size,
     )
     .await
     .unwrap();
     assert_eq!(cold, data);
     let cold_requests = mock.state().get_counts["warm.bin"];
-    assert_eq!(cold_requests, 1, "cold read must fetch from the mock cloud once");
+    assert_eq!(
+        cold_requests, 1,
+        "cold read must fetch from the mock cloud once"
+    );
 
     let warm = read_through_cache(
-        &client, &cache, "acct", "warm.bin", "warm.bin", &generation, 0, size,
+        &client,
+        &cache,
+        "acct",
+        "warm.bin",
+        "warm.bin",
+        &generation,
+        0,
+        size,
     )
     .await
     .unwrap();
@@ -1135,15 +1165,14 @@ fn t4_eviction_under_strict_cap_preserves_pinned_and_dirty_blocks() {
     let temp = TempDir::new("cache-evict");
     let block = 64 * 1024u64;
     let max = 256 * 1024u64;
-    let cache = HybridCacheManager::new(
-        temp.path(),
-        cache_config(max, 64 * 1024, block),
-        None,
-    )
-    .unwrap();
+    let cache =
+        HybridCacheManager::new(temp.path(), cache_config(max, 64 * 1024, block), None).unwrap();
 
     for index in 0..10u64 {
-        let data = pattern(block as usize, (index as u8).wrapping_mul(13).wrapping_add(2));
+        let data = pattern(
+            block as usize,
+            (index as u8).wrapping_mul(13).wrapping_add(2),
+        );
         let file = format!("file-{index}.bin");
         cache.write_range("acct", &file, 0, &data).unwrap();
         if index == 0 {
@@ -1230,8 +1259,10 @@ fn t4_cache_reopen_persists_mappings_pins_and_dirty_blocks() {
     let first_data = pattern(block as usize, 41);
     let second_data = pattern(block as usize, 43);
     {
-        let cache = HybridCacheManager::new(temp.path(), config.clone(), None).unwrap();
-        cache.write_range("acct", "reopen.bin", 0, &first_data).unwrap();
+        let cache = HybridCacheManager::new(temp.path(), config, None).unwrap();
+        cache
+            .write_range("acct", "reopen.bin", 0, &first_data)
+            .unwrap();
         cache
             .write_range("acct", "reopen.bin", block, &second_data)
             .unwrap();
@@ -1265,7 +1296,10 @@ fn t4_cache_reopen_persists_mappings_pins_and_dirty_blocks() {
     );
     let dirty = reopened.list_dirty_entries();
     assert_eq!(dirty.len(), 1, "one dirty block restored, got {dirty:?}");
-    assert!(dirty[0].ends_with(":1"), "dirty entry must be block 1: {dirty:?}");
+    assert!(
+        dirty[0].ends_with(":1"),
+        "dirty entry must be block 1: {dirty:?}"
+    );
     println!(
         "TEST4 reopen: blocks={}, mappings restored, dirty={:?} PASS",
         reopened.l2_block_count(),
@@ -1291,7 +1325,11 @@ fn t4_senc_tamper_is_purged_never_returned() {
         .join(&hash[..2])
         .join(format!("{hash}.chk"));
     let mut bytes = std::fs::read(&block_path).unwrap();
-    assert_eq!(&bytes[..4], b"SENC", "encrypted block must carry SENC framing");
+    assert_eq!(
+        &bytes[..4],
+        b"SENC",
+        "encrypted block must carry SENC framing"
+    );
     // Flip one ciphertext bit after the header (magic + nonce = 16 bytes).
     bytes[20] ^= 0x01;
     std::fs::write(&block_path, &bytes).unwrap();
@@ -1329,9 +1367,7 @@ fn test_cache(temp: &TempDir, block: u64) -> Arc<HybridCacheManager> {
 }
 
 fn fake_resolver(cloud: Arc<FakeCloud>) -> sora_engine::synchronization::CloudResolver {
-    Arc::new(move |_account: &str| {
-        Some(cloud.clone() as Arc<dyn CloudStorageClient>)
-    })
+    Arc::new(move |_account: &str| Some(cloud.clone() as Arc<dyn CloudStorageClient>))
 }
 
 fn sync_op(file: &str, data: &[u8]) -> SyncOp {
@@ -1354,7 +1390,10 @@ async fn t6_offline_queueing_and_flush_on_reconnect_without_data_loss() {
     queue.enqueue(sync_op("offline-b.bin", &second));
     assert_eq!(queue.len(), 2);
     assert_eq!(queue.status(), "Offline (queueing)");
-    assert!(queue.pop_next().is_none(), "offline queue must not dispatch");
+    assert!(
+        queue.pop_next().is_none(),
+        "offline queue must not dispatch"
+    );
 
     // Write-back engine side: simulate a network outage, then reconnect.
     let temp = TempDir::new("sync-offline");
@@ -1371,11 +1410,29 @@ async fn t6_offline_queueing_and_flush_on_reconnect_without_data_loss() {
     .unwrap();
     engine.stop();
     engine
-        .write("acct", "offline-a.bin", "/remote/offline-a.bin", 0, &first, 0, None, None)
+        .write(
+            "acct",
+            "offline-a.bin",
+            "/remote/offline-a.bin",
+            0,
+            &first,
+            0,
+            None,
+            None,
+        )
         .await
         .unwrap();
     engine
-        .write("acct", "offline-b.bin", "/remote/offline-b.bin", 0, &second, 0, None, None)
+        .write(
+            "acct",
+            "offline-b.bin",
+            "/remote/offline-b.bin",
+            0,
+            &second,
+            0,
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(engine.pending_count(), 2);
@@ -1402,16 +1459,16 @@ async fn t6_offline_queueing_and_flush_on_reconnect_without_data_loss() {
     assert_eq!(dispatched[0].1, first);
     assert_eq!(dispatched[1].1, second);
     assert!(queue.is_empty());
-    println!("TEST6 offline queue: 2 queued while offline, 2 flushed on reconnect, 0 bytes lost PASS");
+    println!(
+        "TEST6 offline queue: 2 queued while offline, 2 flushed on reconnect, 0 bytes lost PASS"
+    );
 }
 
 #[tokio::test]
 async fn t6_high_latency_midstream_chunk_drop_recovers() {
     let mock = MockGcs::start().await;
     mock.state().latency = Duration::from_millis(15);
-    mock.state()
-        .drop_chunk_keys
-        .insert("drop.bin".to_string());
+    mock.state().drop_chunk_keys.insert("drop.bin".to_string());
     let client = mock.client();
     let data = pattern(2 * 1024 * 1024, 79);
     let started = Instant::now();
@@ -1455,11 +1512,29 @@ async fn t6_expired_auth_401_preserves_dirty_wal_across_restart() {
         .unwrap();
         engine.stop();
         engine
-            .write("acct", "auth.bin", "/remote/auth.bin", 0, &first, 0, None, None)
+            .write(
+                "acct",
+                "auth.bin",
+                "/remote/auth.bin",
+                0,
+                &first,
+                0,
+                None,
+                None,
+            )
             .await
             .unwrap();
         engine
-            .write("acct", "auth.bin", "/remote/auth.bin", block as i64, &second, 1, None, None)
+            .write(
+                "acct",
+                "auth.bin",
+                "/remote/auth.bin",
+                block as i64,
+                &second,
+                1,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(engine.flush_all().await, WriteSyncState::Failed);
@@ -1498,7 +1573,10 @@ async fn t6_expired_auth_401_preserves_dirty_wal_across_restart() {
     assert_eq!(engine.pending_count(), 0);
     assert_eq!(cloud.uploads.load(Ordering::Relaxed), 2);
     let (object, _) = cloud.object("auth.bin").unwrap();
-    assert_eq!(object, second, "the last block's acknowledged bytes are durable");
+    assert_eq!(
+        object, second,
+        "the last block's acknowledged bytes are durable"
+    );
     println!("TEST6 expired-auth 401: WAL writes=2 preserved, recovered=2 after restart, flush after re-auth PASS");
 }
 
@@ -1519,7 +1597,10 @@ fn t6_wal_torn_tail_crash_recovery_truncates_without_losing_committed_frames() {
 
     // Torn tail: a partial 20-byte frame header written by a crashed append.
     {
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         file.write_all(&[0xAB; 20]).unwrap();
         file.sync_all().unwrap();
     }
@@ -1540,7 +1621,11 @@ fn t6_wal_torn_tail_crash_recovery_truncates_without_losing_committed_frames() {
     // Torn payload tail on a copy: truncate the last 7 bytes.
     let copy_path = temp.path().join("torn-payload.wal");
     std::fs::copy(&path, &copy_path).unwrap();
-    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&copy_path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&copy_path)
+        .unwrap();
     let len = file.metadata().unwrap().len();
     file.set_len(len - 7).unwrap();
     file.seek(SeekFrom::Start(0)).unwrap();
@@ -1550,7 +1635,11 @@ fn t6_wal_torn_tail_crash_recovery_truncates_without_losing_committed_frames() {
     drop(file);
     let mut journal = WriteAheadJournal::open(&copy_path).unwrap();
     let entries = journal.replay().unwrap();
-    assert_eq!(entries.len(), 2, "truncated tail frame is discarded, prefix kept");
+    assert_eq!(
+        entries.len(),
+        2,
+        "truncated tail frame is discarded, prefix kept"
+    );
     println!(
         "TEST6 WAL torn tail: committed_len={}, appended_garbage=20, replayed=3 then 2 after payload truncation PASS",
         committed_len
@@ -1592,9 +1681,16 @@ async fn t6_generation_conflict_preserves_remote_and_records_conflict() {
         engine.conflicts()[0].expected_generation.as_deref(),
         Some("4")
     );
-    assert_eq!(engine.pending_count(), 0, "conflict is journaled, not retried forever");
+    assert_eq!(
+        engine.pending_count(),
+        0,
+        "conflict is journaled, not retried forever"
+    );
     let (remote, generation) = cloud.object("conflict.bin").unwrap();
-    assert_eq!(remote, b"newer-remote-bytes", "412 must never overwrite newer bytes");
+    assert_eq!(
+        remote, b"newer-remote-bytes",
+        "412 must never overwrite newer bytes"
+    );
     assert_eq!(generation, 5);
     assert_eq!(
         engine.recover_pending_writes().unwrap(),
@@ -1643,7 +1739,16 @@ fn seed_wal_fixture_for_crash_harness() {
         let first = pattern(block as usize, 101);
         let second = pattern(block as usize, 103);
         engine
-            .write("acct", "crash.bin", "/remote/crash.bin", 0, &first, 0, None, None)
+            .write(
+                "acct",
+                "crash.bin",
+                "/remote/crash.bin",
+                0,
+                &first,
+                0,
+                None,
+                None,
+            )
             .await
             .unwrap();
         engine

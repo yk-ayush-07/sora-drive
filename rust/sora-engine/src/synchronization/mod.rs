@@ -84,7 +84,10 @@ pub struct WriteJournalRecord {
 
 impl WriteJournalRecord {
     fn key(&self) -> String {
-        format!("{}:{}:{}:{}", self.account_id, self.file_id, self.block_index, self.offset)
+        format!(
+            "{}:{}:{}:{}",
+            self.account_id, self.file_id, self.block_index, self.offset
+        )
     }
 
     fn pending_key(&self) -> String {
@@ -99,8 +102,7 @@ struct PendingWrite {
 }
 
 /// Resolves an account id to its cloud client.
-pub type CloudResolver =
-    Arc<dyn Fn(&str) -> Option<Arc<dyn CloudStorageClient>> + Send + Sync>;
+pub type CloudResolver = Arc<dyn Fn(&str) -> Option<Arc<dyn CloudStorageClient>> + Send + Sync>;
 
 /// Write-back / write-through engine (C# `WriteCacheEngine`).
 pub struct WriteCacheEngine {
@@ -227,8 +229,7 @@ impl WriteCacheEngine {
     }
 
     fn append_record(&self, record: &WriteJournalRecord) -> Result<u64> {
-        let payload = serde_json::to_vec(record)
-            .map_err(|e| SoraError::Json(e.to_string()))?;
+        let payload = serde_json::to_vec(record).map_err(|e| SoraError::Json(e.to_string()))?;
         self.journal.lock().append(&payload)
     }
 
@@ -238,6 +239,7 @@ impl WriteCacheEngine {
     /// `CloudAcked`; WriteBack journals durably, marks dirty, and returns
     /// `PendingLocalDirty`. A 412 in either mode returns `Conflict` (and is
     /// journaled as such), never an overwrite.
+    #[allow(clippy::too_many_arguments)]
     pub async fn write(
         &self,
         account_id: &str,
@@ -258,7 +260,9 @@ impl WriteCacheEngine {
             return Ok(WriteSyncState::Failed);
         }
         if offset < 0 {
-            return Err(SoraError::InvalidArgument("offset must be >= 0".to_string()));
+            return Err(SoraError::InvalidArgument(
+                "offset must be >= 0".to_string(),
+            ));
         }
 
         let record = WriteJournalRecord {
@@ -285,7 +289,15 @@ impl WriteCacheEngine {
 
         if self.mode == CacheWriteMode::WriteThrough {
             let shared = self.shared_state();
-            return match upload_with_retry(&shared, account_id, remote_path, data, expected_generation).await {
+            return match upload_with_retry(
+                &shared,
+                account_id,
+                remote_path,
+                data,
+                expected_generation,
+            )
+            .await
+            {
                 Ok(_) => {
                     let mut ack = record.clone();
                     ack.op_type = WriteOpType::Ack;
@@ -305,7 +317,8 @@ impl WriteCacheEngine {
         }
 
         // WriteBack: mark dirty (prevents eviction), track pending, report.
-        self.cache.mark_dirty(account_id, file_id, block_index as u64);
+        self.cache
+            .mark_dirty(account_id, file_id, block_index as u64);
         self.pending.lock().insert(
             record.pending_key(),
             PendingWrite {
@@ -368,8 +381,10 @@ impl WriteCacheEngine {
         let mut overall = WriteSyncState::CloudAcked;
         for (account_id, file_id) in files {
             match self.flush_file(&account_id, &file_id).await {
-                Ok(state) if state == WriteSyncState::Conflict => overall = WriteSyncState::Conflict,
-                Ok(state) if state == WriteSyncState::Failed && overall != WriteSyncState::Conflict => {
+                Ok(WriteSyncState::Conflict) => overall = WriteSyncState::Conflict,
+                Ok(state)
+                    if state == WriteSyncState::Failed && overall != WriteSyncState::Conflict =>
+                {
                     overall = WriteSyncState::Failed
                 }
                 Ok(_) => {}
@@ -551,7 +566,11 @@ async fn flush_one(
             ack.op_type = WriteOpType::Ack;
             append_shared(shared, &ack);
             pending.lock().remove(&record.pending_key());
-            shared.cache.clear_dirty(&record.account_id, &record.file_id, record.block_index as u64);
+            shared.cache.clear_dirty(
+                &record.account_id,
+                &record.file_id,
+                record.block_index as u64,
+            );
             if let Some(metrics) = &shared.metrics {
                 metrics.sub_pending_write_back_bytes(pending_write.data.len() as u64);
             }
@@ -566,7 +585,11 @@ async fn flush_one(
             append_shared(shared, &conflict);
             conflicts.lock().push(conflict);
             if pending.lock().remove(&record.pending_key()).is_some() {
-                shared.cache.clear_dirty(&record.account_id, &record.file_id, record.block_index as u64);
+                shared.cache.clear_dirty(
+                    &record.account_id,
+                    &record.file_id,
+                    record.block_index as u64,
+                );
                 if let Some(metrics) = &shared.metrics {
                     metrics.sub_pending_write_back_bytes(pending_write.data.len() as u64);
                 }
@@ -590,12 +613,18 @@ async fn upload_with_retry(
     data: &[u8],
     expected_generation: Option<&str>,
 ) -> Result<ObjectMetadata> {
-    let client = shared
-        .resolver
-        .as_ref()(account_id)
-        .ok_or_else(|| SoraError::Internal(format!("no cloud provider for account '{account_id}'")))?;
-    let object = remote_path.rsplit(['\\', '/']).next().unwrap_or(remote_path);
-    let object = if object.is_empty() { remote_path } else { object };
+    let client = shared.resolver.as_ref()(account_id).ok_or_else(|| {
+        SoraError::Internal(format!("no cloud provider for account '{account_id}'"))
+    })?;
+    let object = remote_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(remote_path);
+    let object = if object.is_empty() {
+        remote_path
+    } else {
+        object
+    };
     let mut attempt = 0usize;
     loop {
         match client
@@ -603,7 +632,9 @@ async fn upload_with_retry(
             .await
         {
             Ok(metadata) => return Ok(metadata),
-            Err(error) if error.is_precondition_failed() || error.is_cancelled() => return Err(error),
+            Err(error) if error.is_precondition_failed() || error.is_cancelled() => {
+                return Err(error)
+            }
             Err(error) => {
                 attempt += 1;
                 if attempt >= shared.upload_attempts {
@@ -876,6 +907,12 @@ impl SyncQueue {
     }
 }
 
+impl Default for SyncQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,7 +977,10 @@ mod tests {
             self.uploads.fetch_add(1, Ordering::Relaxed);
             let mut objects = self.objects.lock();
             if objects.contains_key(object) {
-                return Err(SoraError::precondition_failed(Some(object.to_string()), Some("0".to_string())));
+                return Err(SoraError::precondition_failed(
+                    Some(object.to_string()),
+                    Some("0".to_string()),
+                ));
             }
             objects.insert(object.to_string(), (data.clone(), "1".to_string()));
             Ok(ObjectMetadata {
@@ -971,7 +1011,11 @@ mod tests {
             }
             let next_generation = objects
                 .get(object)
-                .map(|(_, g)| g.parse::<u64>().map(|n| (n + 1).to_string()).unwrap_or_else(|_| "2".to_string()))
+                .map(|(_, g)| {
+                    g.parse::<u64>()
+                        .map(|n| (n + 1).to_string())
+                        .unwrap_or_else(|_| "2".to_string())
+                })
                 .unwrap_or_else(|| "1".to_string());
             objects.insert(object.to_string(), (data, next_generation.clone()));
             Ok(ObjectMetadata {
@@ -993,7 +1037,10 @@ mod tests {
                 .get(object)
                 .ok_or_else(|| SoraError::NotFound(object.to_string()))?;
             if gen != generation {
-                return Err(SoraError::precondition_failed(Some(object.to_string()), Some(generation.to_string())));
+                return Err(SoraError::precondition_failed(
+                    Some(object.to_string()),
+                    Some(generation.to_string()),
+                ));
             }
             Ok(data[start as usize..=(end_inclusive as usize).min(data.len() - 1)].to_vec())
         }
@@ -1005,7 +1052,8 @@ mod tests {
             _chunk_size: usize,
             expected_generation: Option<&str>,
         ) -> Result<ObjectMetadata> {
-            self.update_with_generation(object, data, expected_generation).await
+            self.update_with_generation(object, data, expected_generation)
+                .await
         }
     }
 
@@ -1030,11 +1078,23 @@ mod tests {
         engine.stop(); // deterministic: no background interference
 
         let state = engine
-            .write("acct", "file-1", "folder/file-1.bin", 0, b"through-data-1234", 0, None, None)
+            .write(
+                "acct",
+                "file-1",
+                "folder/file-1.bin",
+                0,
+                b"through-data-1234",
+                0,
+                None,
+                None,
+            )
             .await
             .expect("write");
         assert_eq!(state, WriteSyncState::CloudAcked);
-        assert_eq!(fake.object("file-1.bin").map(|(d, _)| d), Some(b"through-data-1234".to_vec()));
+        assert_eq!(
+            fake.object("file-1.bin").map(|(d, _)| d),
+            Some(b"through-data-1234".to_vec())
+        );
         assert_eq!(engine.pending_count(), 0);
 
         // Journal holds Write + Ack.
@@ -1072,15 +1132,30 @@ mod tests {
             .with_upload_attempts(2);
             engine.stop();
             let state = engine
-                .write("acct", "file-2", "file-2.bin", 0, b"backed-up-bytes!", 0, None, None)
+                .write(
+                    "acct",
+                    "file-2",
+                    "file-2.bin",
+                    0,
+                    b"backed-up-bytes!",
+                    0,
+                    None,
+                    None,
+                )
                 .await
                 .expect("writeback write");
             assert_eq!(state, WriteSyncState::PendingLocalDirty);
             assert_eq!(engine.pending_count(), 1);
-            assert!(!cache.list_dirty_entries().is_empty(), "write-back block must be dirty");
+            assert!(
+                !cache.list_dirty_entries().is_empty(),
+                "write-back block must be dirty"
+            );
             // Simulated crash: engine dropped without flushing, flusher stopped.
         }
-        assert!(fake.object("file-2.bin").is_none(), "nothing uploaded before crash");
+        assert!(
+            fake.object("file-2.bin").is_none(),
+            "nothing uploaded before crash"
+        );
 
         // Restarted engine over the same WAL + cache recovers the dirty write.
         let engine2 = WriteCacheEngine::new(
@@ -1099,9 +1174,15 @@ mod tests {
 
         let state = engine2.flush_file("acct", "file-2").await.expect("flush");
         assert_eq!(state, WriteSyncState::CloudAcked);
-        assert_eq!(fake.object("file-2.bin").map(|(d, _)| d), Some(b"backed-up-bytes!".to_vec()));
+        assert_eq!(
+            fake.object("file-2.bin").map(|(d, _)| d),
+            Some(b"backed-up-bytes!".to_vec())
+        );
         assert_eq!(engine2.pending_count(), 0);
-        assert!(cache.list_dirty_entries().is_empty(), "dirty cleared after ack");
+        assert!(
+            cache.list_dirty_entries().is_empty(),
+            "dirty cleared after ack"
+        );
 
         // A third recovery sees the Ack and re-enqueues nothing.
         let engine3 = WriteCacheEngine::new(
@@ -1135,15 +1216,30 @@ mod tests {
         engine.stop();
 
         let state = engine
-            .write("acct", "file-3", "file-3.bin", 0, b"stale-local-write", 0, None, Some("3"))
+            .write(
+                "acct",
+                "file-3",
+                "file-3.bin",
+                0,
+                b"stale-local-write",
+                0,
+                None,
+                Some("3"),
+            )
             .await
             .expect("write returns conflict state, not error");
         assert_eq!(state, WriteSyncState::Conflict);
         // Remote object untouched.
-        assert_eq!(fake.object("file-3.bin"), Some((b"remote-truth".to_vec(), "9".to_string())));
+        assert_eq!(
+            fake.object("file-3.bin"),
+            Some((b"remote-truth".to_vec(), "9".to_string()))
+        );
         // Conflict preserved for reconciliation, journaled, not pending.
         assert_eq!(engine.conflicts().len(), 1);
-        assert_eq!(engine.conflicts()[0].expected_generation.as_deref(), Some("3"));
+        assert_eq!(
+            engine.conflicts()[0].expected_generation.as_deref(),
+            Some("3")
+        );
         assert_eq!(engine.pending_count(), 0);
 
         // WriteBack mode surfaces the same conflict on flush.
@@ -1157,24 +1253,60 @@ mod tests {
         .expect("engine wb");
         engine_wb.stop();
         let state = engine_wb
-            .write("acct", "file-3", "file-3.bin", 0, b"stale-wb-write!!", 0, None, Some("3"))
+            .write(
+                "acct",
+                "file-3",
+                "file-3.bin",
+                0,
+                b"stale-wb-write!!",
+                0,
+                None,
+                Some("3"),
+            )
             .await
             .expect("wb write");
         assert_eq!(state, WriteSyncState::PendingLocalDirty);
         let flushed = engine_wb.flush_all().await;
         assert_eq!(flushed, WriteSyncState::Conflict);
         assert_eq!(engine_wb.conflicts().len(), 1);
-        assert_eq!(fake.object("file-3.bin"), Some((b"remote-truth".to_vec(), "9".to_string())));
+        assert_eq!(
+            fake.object("file-3.bin"),
+            Some((b"remote-truth".to_vec(), "9".to_string()))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn sync_queue_priority_pause_and_offline() {
         let queue = SyncQueue::new();
-        queue.enqueue(SyncOp::upsert("a", "bg-1", "bg-1", vec![1], SyncPriority::Background));
-        queue.enqueue(SyncOp::upsert("a", "fg-1", "fg-1", vec![2], SyncPriority::Foreground));
-        queue.enqueue(SyncOp::upsert("a", "n-1", "n-1", vec![3], SyncPriority::Normal));
-        queue.enqueue(SyncOp::upsert("a", "bg-2", "bg-2", vec![4], SyncPriority::Background));
+        queue.enqueue(SyncOp::upsert(
+            "a",
+            "bg-1",
+            "bg-1",
+            vec![1],
+            SyncPriority::Background,
+        ));
+        queue.enqueue(SyncOp::upsert(
+            "a",
+            "fg-1",
+            "fg-1",
+            vec![2],
+            SyncPriority::Foreground,
+        ));
+        queue.enqueue(SyncOp::upsert(
+            "a",
+            "n-1",
+            "n-1",
+            vec![3],
+            SyncPriority::Normal,
+        ));
+        queue.enqueue(SyncOp::upsert(
+            "a",
+            "bg-2",
+            "bg-2",
+            vec![4],
+            SyncPriority::Background,
+        ));
         assert_eq!(queue.len(), 4);
 
         // Priority first, FIFO within priority.
@@ -1187,7 +1319,13 @@ mod tests {
         assert_eq!(queue.status(), "Paused");
         assert!(queue.pop_next().is_none(), "background held while paused");
         assert_eq!(queue.len(), 2, "held ops are retained, not discarded");
-        queue.enqueue(SyncOp::upsert("a", "fg-2", "fg-2", vec![5], SyncPriority::Foreground));
+        queue.enqueue(SyncOp::upsert(
+            "a",
+            "fg-2",
+            "fg-2",
+            vec![5],
+            SyncPriority::Foreground,
+        ));
         assert_eq!(queue.pop_next().expect("fg still runs").file_id, "fg-2");
         queue.resume();
 
@@ -1196,11 +1334,19 @@ mod tests {
         assert!(queue.is_offline());
         assert_eq!(queue.status(), "Offline (queueing)");
         assert!(queue.pop_next().is_none());
-        queue.enqueue(SyncOp::upsert("a", "off-1", "off-1", vec![6], SyncPriority::Normal));
+        queue.enqueue(SyncOp::upsert(
+            "a",
+            "off-1",
+            "off-1",
+            vec![6],
+            SyncPriority::Normal,
+        ));
         assert_eq!(queue.len(), 3);
         queue.exit_offline();
         assert_eq!(queue.status(), "Syncing (0 active, 3 pending)");
-        let drained: Vec<String> = std::iter::from_fn(|| queue.pop_next()).map(|op| op.file_id).collect();
+        let drained: Vec<String> = std::iter::from_fn(|| queue.pop_next())
+            .map(|op| op.file_id)
+            .collect();
         assert_eq!(drained, vec!["off-1", "bg-1", "bg-2"]);
         assert!(queue.is_empty());
         assert_eq!(queue.status(), "Idle");
@@ -1209,14 +1355,31 @@ mod tests {
     #[test]
     fn sync_queue_coalesces_and_cancels() {
         let queue = SyncQueue::new();
-        let first = queue.enqueue(SyncOp::upsert("a", "f", "f", vec![1, 2, 3], SyncPriority::Normal));
-        let second = queue.enqueue(SyncOp::upsert("a", "f", "f", vec![9, 9], SyncPriority::Normal));
+        let first = queue.enqueue(SyncOp::upsert(
+            "a",
+            "f",
+            "f",
+            vec![1, 2, 3],
+            SyncPriority::Normal,
+        ));
+        let second = queue.enqueue(SyncOp::upsert(
+            "a",
+            "f",
+            "f",
+            vec![9, 9],
+            SyncPriority::Normal,
+        ));
         assert_eq!(first, second, "same file+kind coalesces to the queued id");
         assert_eq!(queue.len(), 1);
         let op = queue.pop_next().expect("op");
         assert_eq!(op.data(), vec![9, 9]);
 
-        let id = queue.enqueue(SyncOp::delete("a", "gone", "gone", SyncPriority::Background));
+        let id = queue.enqueue(SyncOp::delete(
+            "a",
+            "gone",
+            "gone",
+            SyncPriority::Background,
+        ));
         assert!(queue.contains(&id));
         assert!(queue.cancel(&id));
         assert!(!queue.cancel(&id));

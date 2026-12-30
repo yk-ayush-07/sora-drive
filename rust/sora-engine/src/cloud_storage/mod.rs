@@ -112,7 +112,11 @@ impl GcsStorageClient {
         }
     }
 
-    pub fn with_bearer_token(base_url: impl Into<String>, bucket: impl Into<String>, token: impl Into<String>) -> Self {
+    pub fn with_bearer_token(
+        base_url: impl Into<String>,
+        bucket: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
         let mut client = GcsStorageClient::new(base_url, bucket);
         client.auth = Auth::Bearer(token.into());
         client
@@ -123,7 +127,12 @@ impl GcsStorageClient {
         let credentials = google_cloud_auth::credentials::Builder::default()
             .with_scopes([GCS_READ_WRITE_SCOPE])
             .build()
-            .map_err(|e| SoraError::auth_required(Some("gcs".to_string()), format!("ADC credentials unavailable: {e}")))?;
+            .map_err(|e| {
+                SoraError::auth_required(
+                    Some("gcs".to_string()),
+                    format!("ADC credentials unavailable: {e}"),
+                )
+            })?;
         let mut client = GcsStorageClient::new(base_url, bucket);
         client.auth = Auth::Credentials(credentials);
         Ok(client)
@@ -140,21 +149,37 @@ impl GcsStorageClient {
         let contents = std::fs::read_to_string(credentials_path).map_err(|e| {
             SoraError::auth_required(
                 Some("gcs".to_string()),
-                format!("cannot read credentials file {}: {e}", credentials_path.display()),
+                format!(
+                    "cannot read credentials file {}: {e}",
+                    credentials_path.display()
+                ),
             )
         })?;
         let json: serde_json::Value = serde_json::from_str(&contents).map_err(|e| {
-            SoraError::auth_required(Some("gcs".to_string()), format!("credentials file is not valid JSON: {e}"))
+            SoraError::auth_required(
+                Some("gcs".to_string()),
+                format!("credentials file is not valid JSON: {e}"),
+            )
         })?;
         let credentials = if json.get("type").and_then(|t| t.as_str()) == Some("service_account") {
             google_cloud_auth::credentials::service_account::Builder::new(json)
                 .build()
-                .map_err(|e| SoraError::auth_required(Some("gcs".to_string()), format!("service-account credentials invalid: {e}")))?
+                .map_err(|e| {
+                    SoraError::auth_required(
+                        Some("gcs".to_string()),
+                        format!("service-account credentials invalid: {e}"),
+                    )
+                })?
         } else {
             google_cloud_auth::credentials::Builder::default()
                 .with_scopes([GCS_READ_WRITE_SCOPE])
                 .build()
-                .map_err(|e| SoraError::auth_required(Some("gcs".to_string()), format!("ADC credentials unavailable: {e}")))?
+                .map_err(|e| {
+                    SoraError::auth_required(
+                        Some("gcs".to_string()),
+                        format!("ADC credentials unavailable: {e}"),
+                    )
+                })?
         };
         let mut client = GcsStorageClient::new(base_url, bucket);
         client.auth = Auth::Credentials(credentials);
@@ -175,15 +200,25 @@ impl GcsStorageClient {
         &self.bucket
     }
 
-    async fn authorized(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+    async fn authorized(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
         match &self.auth {
             Auth::None => Ok(request),
-            Auth::Bearer(token) => Ok(request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))),
+            Auth::Bearer(token) => {
+                Ok(request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")))
+            }
             Auth::Credentials(credentials) => {
                 let headers = credentials
                     .headers(http::Extensions::new())
                     .await
-                    .map_err(|e| SoraError::auth_required(Some("gcs".to_string()), format!("failed to mint access token: {e}")))?;
+                    .map_err(|e| {
+                        SoraError::auth_required(
+                            Some("gcs".to_string()),
+                            format!("failed to mint access token: {e}"),
+                        )
+                    })?;
                 match headers {
                     google_cloud_auth::credentials::CacheableResource::New { data, .. } => {
                         let mut request = request;
@@ -239,13 +274,20 @@ impl GcsStorageClient {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(SoraError::Internal(format!("GCS request failed after retries: {error}")));
+                    return Err(SoraError::Internal(format!(
+                        "GCS request failed after retries: {error}"
+                    )));
                 }
             }
         }
     }
 
-    fn upload_url(&self, object: &str, upload_type: &str, if_generation_match: Option<&str>) -> String {
+    fn upload_url(
+        &self,
+        object: &str,
+        upload_type: &str,
+        if_generation_match: Option<&str>,
+    ) -> String {
         let mut url = format!(
             "{}/upload/storage/v1/b/{}/o?uploadType={}&name={}",
             self.base_url,
@@ -254,7 +296,10 @@ impl GcsStorageClient {
             encode_component(object)
         );
         if let Some(generation) = if_generation_match {
-            url.push_str(&format!("&ifGenerationMatch={}", encode_component(generation)));
+            url.push_str(&format!(
+                "&ifGenerationMatch={}",
+                encode_component(generation)
+            ));
         }
         url
     }
@@ -287,7 +332,10 @@ impl GcsStorageClient {
             .header("Content-Range", format!("bytes */{total}"))
             .body(Vec::<u8>::new());
         let request = self.authorized(request).await?;
-        let response = request.send().await.map_err(|e| SoraError::Internal(format!("resumable status query failed: {e}")))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| SoraError::Internal(format!("resumable status query failed: {e}")))?;
         match response.status().as_u16() {
             308 => Ok(parse_range_header(response.headers()).map(|(_, end)| end + 1)),
             200 | 201 => Ok(Some(total)),
@@ -300,7 +348,9 @@ impl GcsStorageClient {
 impl CloudStorageClient for GcsStorageClient {
     async fn upload_new(&self, object: &str, data: Vec<u8>) -> Result<ObjectMetadata> {
         if object.is_empty() {
-            return Err(SoraError::InvalidArgument("object name is required".to_string()));
+            return Err(SoraError::InvalidArgument(
+                "object name is required".to_string(),
+            ));
         }
         self.media_upload(object, &data, Some("0")).await
     }
@@ -312,7 +362,9 @@ impl CloudStorageClient for GcsStorageClient {
         expected_generation: Option<&str>,
     ) -> Result<ObjectMetadata> {
         if object.is_empty() {
-            return Err(SoraError::InvalidArgument("object name is required".to_string()));
+            return Err(SoraError::InvalidArgument(
+                "object name is required".to_string(),
+            ));
         }
         self.media_upload(object, &data, expected_generation).await
     }
@@ -343,20 +395,31 @@ impl CloudStorageClient for GcsStorageClient {
         );
         let range = format!("bytes={start}-{end_inclusive}");
         let response = self
-            .send_with_retry(|| self.http.get(&url).header(reqwest::header::RANGE, range.clone()))
+            .send_with_retry(|| {
+                self.http
+                    .get(&url)
+                    .header(reqwest::header::RANGE, range.clone())
+            })
             .await?;
         let status = response.status().as_u16();
         match status {
             200 | 206 => {
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|e| SoraError::Internal(format!("failed to read GCS range body: {e}")))?;
+                let bytes = response.bytes().await.map_err(|e| {
+                    SoraError::Internal(format!("failed to read GCS range body: {e}"))
+                })?;
                 Ok(bytes.to_vec())
             }
-            412 => Err(SoraError::precondition_failed(Some(object.to_string()), Some(generation.to_string()))),
-            401 | 403 => Err(SoraError::auth_required(Some("gcs".to_string()), format!("GCS range read unauthorized (HTTP {status})"))),
-            404 => Err(SoraError::NotFound(format!("GCS object '{object}' generation '{generation}'"))),
+            412 => Err(SoraError::precondition_failed(
+                Some(object.to_string()),
+                Some(generation.to_string()),
+            )),
+            401 | 403 => Err(SoraError::auth_required(
+                Some("gcs".to_string()),
+                format!("GCS range read unauthorized (HTTP {status})"),
+            )),
+            404 => Err(SoraError::NotFound(format!(
+                "GCS object '{object}' generation '{generation}'"
+            ))),
             other => Err(SoraError::Internal(format!(
                 "GCS range read failed with HTTP {other} for '{object}'"
             ))),
@@ -371,16 +434,21 @@ impl CloudStorageClient for GcsStorageClient {
         expected_generation: Option<&str>,
     ) -> Result<ObjectMetadata> {
         if object.is_empty() {
-            return Err(SoraError::InvalidArgument("object name is required".to_string()));
+            return Err(SoraError::InvalidArgument(
+                "object name is required".to_string(),
+            ));
         }
         if chunk_size == 0 {
-            return Err(SoraError::InvalidArgument("chunk size must be > 0".to_string()));
+            return Err(SoraError::InvalidArgument(
+                "chunk size must be > 0".to_string(),
+            ));
         }
         let total = data.len() as u64;
 
         // 1. Initiate the resumable session.
         let initiate_url = self.upload_url(object, "resumable", expected_generation);
-        let metadata_json = serde_json::json!({ "name": object, "bucket": self.bucket }).to_string();
+        let metadata_json =
+            serde_json::json!({ "name": object, "bucket": self.bucket }).to_string();
         let response = self
             .send_with_retry(|| {
                 self.http
@@ -399,7 +467,10 @@ impl CloudStorageClient for GcsStorageClient {
             ));
         }
         if status == 401 || status == 403 {
-            return Err(SoraError::auth_required(Some("gcs".to_string()), format!("GCS resumable initiation unauthorized (HTTP {status})")));
+            return Err(SoraError::auth_required(
+                Some("gcs".to_string()),
+                format!("GCS resumable initiation unauthorized (HTTP {status})"),
+            ));
         }
         if !(200..300).contains(&status) {
             let detail = response.text().await.unwrap_or_default();
@@ -412,7 +483,11 @@ impl CloudStorageClient for GcsStorageClient {
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
-            .ok_or_else(|| SoraError::Internal("GCS resumable initiation returned no Location session URI".to_string()))?;
+            .ok_or_else(|| {
+                SoraError::Internal(
+                    "GCS resumable initiation returned no Location session URI".to_string(),
+                )
+            })?;
 
         // 2. Upload chunks; on 308 resume at the acknowledged offset, on
         // transport/5xx failure query the session status and resume there.
@@ -430,7 +505,9 @@ impl CloudStorageClient for GcsStorageClient {
                     .await?
                     .send()
                     .await
-                    .map_err(|e| SoraError::Internal(format!("GCS empty resumable finalize failed: {e}")))?;
+                    .map_err(|e| {
+                        SoraError::Internal(format!("GCS empty resumable finalize failed: {e}"))
+                    })?;
                 let metadata = expect_metadata(response, object, expected_generation).await?;
                 verify_integrity(&data, &metadata, object)?;
                 return Ok(metadata);
@@ -543,10 +620,9 @@ async fn expect_metadata(
     let status = response.status().as_u16();
     match status {
         200 | 201 => {
-            let text = response
-                .text()
-                .await
-                .map_err(|e| SoraError::Internal(format!("failed to read GCS object response: {e}")))?;
+            let text = response.text().await.map_err(|e| {
+                SoraError::Internal(format!("failed to read GCS object response: {e}"))
+            })?;
             Ok(parse_metadata(&text, object))
         }
         412 => Err(SoraError::precondition_failed(
@@ -582,7 +658,10 @@ fn parse_metadata(text: &str, fallback_name: &str) -> ObjectMetadata {
         metageneration: get_str("metageneration"),
         md5_hash: get_str("md5Hash"),
         crc32c: get_str("crc32c"),
-        size: value.get("size").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()),
+        size: value
+            .get("size")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok()),
         etag: get_str("etag"),
     }
 }
@@ -599,7 +678,9 @@ fn encode_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
@@ -716,11 +797,19 @@ mod tests {
 
     /// Spawns a one-request-per-connection HTTP mock on a loopback port.
     /// Returns `(base_url, recorded_requests, abort_handle)`.
-    async fn spawn_mock<F>(handler: F) -> (String, Arc<StdMutex<Vec<RecordedRequest>>>, tokio::task::AbortHandle)
+    async fn spawn_mock<F>(
+        handler: F,
+    ) -> (
+        String,
+        Arc<StdMutex<Vec<RecordedRequest>>>,
+        tokio::task::AbortHandle,
+    )
     where
         F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
     {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
         let addr = listener.local_addr().expect("mock addr");
         let recorded: Arc<StdMutex<Vec<RecordedRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let handler = Arc::new(handler);
@@ -859,7 +948,8 @@ mod tests {
     #[tokio::test]
     async fn update_with_generation_sends_expected_generation_and_maps_412() {
         // Success path: the expected generation travels in the URL.
-        let (base, recorded, abort) = spawn_mock(|req| MockResponse::new(200, metadata_json("obj", "43", &req.body))).await;
+        let (base, recorded, abort) =
+            spawn_mock(|req| MockResponse::new(200, metadata_json("obj", "43", &req.body))).await;
         let client = test_client(base);
         let metadata = client
             .update_with_generation("obj", b"v2".to_vec(), Some("42"))
@@ -870,13 +960,17 @@ mod tests {
         drop(recorded);
         abort.abort();
 
-        let (base, recorded, abort) = spawn_mock(|_req| MockResponse::new(412, b"precondition failed".to_vec())).await;
+        let (base, recorded, abort) =
+            spawn_mock(|_req| MockResponse::new(412, b"precondition failed".to_vec())).await;
         let client = test_client(base);
         let error = client
             .update_with_generation("obj", b"v2".to_vec(), Some("42"))
             .await
             .expect_err("412 must surface as an error");
-        assert!(matches!(error, SoraError::PreconditionFailed { .. }), "got {error:?}");
+        assert!(
+            matches!(error, SoraError::PreconditionFailed { .. }),
+            "got {error:?}"
+        );
         assert!(error.is_precondition_failed());
         if let SoraError::PreconditionFailed {
             file_id,
@@ -894,9 +988,13 @@ mod tests {
         abort.abort();
 
         // upload_new against an existing object is likewise a 412 conflict.
-        let (base, _recorded, abort) = spawn_mock(|_req| MockResponse::new(412, b"exists".to_vec())).await;
+        let (base, _recorded, abort) =
+            spawn_mock(|_req| MockResponse::new(412, b"exists".to_vec())).await;
         let client = test_client(base);
-        let error = client.upload_new("obj", b"x".to_vec()).await.expect_err("exists");
+        let error = client
+            .upload_new("obj", b"x".to_vec())
+            .await
+            .expect_err("exists");
         assert!(error.is_precondition_failed());
         abort.abort();
     }
@@ -929,7 +1027,11 @@ mod tests {
         assert_eq!(bytes, object_bytes[10..=19].to_vec());
         let requests = recorded.lock();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].path.contains("generation=7"), "pinned generation in URL: {}", requests[0].path);
+        assert!(
+            requests[0].path.contains("generation=7"),
+            "pinned generation in URL: {}",
+            requests[0].path
+        );
         assert!(requests[0].path.contains("alt=media"));
         assert_eq!(requests[0].header("Range"), Some("bytes=10-19"));
         abort.abort();
@@ -998,8 +1100,14 @@ mod tests {
         })
         .await;
         let client = test_client(base);
-        let error = client.upload_new("obj", b"data".to_vec()).await.expect_err("mismatch");
-        assert!(matches!(error, SoraError::Corruption { .. }), "got {error:?}");
+        let error = client
+            .upload_new("obj", b"data".to_vec())
+            .await
+            .expect_err("mismatch");
+        assert!(
+            matches!(error, SoraError::Corruption { .. }),
+            "got {error:?}"
+        );
         abort.abort();
     }
 
@@ -1017,7 +1125,10 @@ mod tests {
         })
         .await;
         let client = test_client(base);
-        let metadata = client.upload_new("obj", b"retry-me".to_vec()).await.expect("eventual success");
+        let metadata = client
+            .upload_new("obj", b"retry-me".to_vec())
+            .await
+            .expect("eventual success");
         assert_eq!(metadata.generation.as_deref(), Some("3"));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 3);
         abort.abort();
@@ -1025,10 +1136,14 @@ mod tests {
 
     #[tokio::test]
     async fn bearer_token_is_sent() {
-        let (base, recorded, abort) = spawn_mock(|req| MockResponse::new(200, metadata_json("obj", "1", &req.body))).await;
+        let (base, recorded, abort) =
+            spawn_mock(|req| MockResponse::new(200, metadata_json("obj", "1", &req.body))).await;
         let client = GcsStorageClient::with_bearer_token(base, "test-bucket", "secret-token")
             .with_retry_base_delay(Duration::from_millis(1));
-        client.upload_new("obj", b"x".to_vec()).await.expect("upload");
+        client
+            .upload_new("obj", b"x".to_vec())
+            .await
+            .expect("upload");
         assert_eq!(
             recorded.lock()[0].header("Authorization"),
             Some("Bearer secret-token")

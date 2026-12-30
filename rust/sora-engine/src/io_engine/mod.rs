@@ -92,7 +92,10 @@ impl std::fmt::Debug for IoEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IoEngine")
             .field("cpu_permits", &self.cpu_permits)
-            .field("cpu_available_permits", &self.cpu_semaphore.available_permits())
+            .field(
+                "cpu_available_permits",
+                &self.cpu_semaphore.available_permits(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -199,7 +202,9 @@ mod tests {
 
     #[test]
     fn config_validation_rejects_zero_permits() {
-        let err = test_config(0).validate().expect_err("zero permits must fail");
+        let err = test_config(0)
+            .validate()
+            .expect_err("zero permits must fail");
         assert!(matches!(err, SoraError::InvalidArgument(_)), "got {err:?}");
         assert!(IoEngine::new(test_config(0)).is_err());
     }
@@ -263,7 +268,10 @@ mod tests {
 
         assert_eq!(completed.load(Ordering::SeqCst), 8);
         let peak = max_active.load(Ordering::SeqCst);
-        assert!(peak <= 2, "peak concurrency {peak} must respect cpu_permits=2");
+        assert!(
+            peak <= 2,
+            "peak concurrency {peak} must respect cpu_permits=2"
+        );
         assert!(peak >= 1, "jobs must actually run");
     }
 }

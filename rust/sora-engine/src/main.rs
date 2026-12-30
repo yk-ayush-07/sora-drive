@@ -62,7 +62,9 @@ where
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         let (flag, inline_value) = match arg.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name.to_string(), Some(value.to_string())),
+            Some((name, value)) if name.starts_with("--") => {
+                (name.to_string(), Some(value.to_string()))
+            }
             _ => (arg.clone(), None),
         };
         let mut take_value = |consumed: &Option<String>| -> Result<String> {
@@ -71,9 +73,9 @@ where
                 Some(_) => Err(SoraError::InvalidArgument(format!(
                     "missing value for '{flag}'"
                 ))),
-                None => iter
-                    .next()
-                    .ok_or_else(|| SoraError::InvalidArgument(format!("missing value for '{flag}'"))),
+                None => iter.next().ok_or_else(|| {
+                    SoraError::InvalidArgument(format!("missing value for '{flag}'"))
+                }),
             }
         };
         match flag.as_str() {
@@ -125,9 +127,8 @@ fn load_config(path: Option<&Path>) -> Result<SoraDriveConfig> {
     // Tolerate a UTF-8 BOM (common from Windows editors); serde_json
     // rejects it, but .NET's reader accepts such files.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    serde_json::from_str(text).map_err(|e| {
-        SoraError::Json(format!("failed to parse config '{}': {e}", path.display()))
-    })
+    serde_json::from_str(text)
+        .map_err(|e| SoraError::Json(format!("failed to parse config '{}': {e}", path.display())))
 }
 
 /// Ctrl+C future. On Windows this registers a real console control
@@ -258,9 +259,10 @@ fn run() -> Result<()> {
         .try_init();
 
     let config = load_config(args.config_path.as_deref())?;
-    let cache_dir = args.cache_dir.clone().unwrap_or_else(|| {
-        Path::new(&config.sync_root_path).join(".sora-cache")
-    });
+    let cache_dir = args
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| Path::new(&config.sync_root_path).join(".sora-cache"));
     let wal_path = cache_dir.join("write-cache.wal");
 
     // One shared collector feeds the cache, the write-back engine, and
@@ -364,8 +366,7 @@ fn run() -> Result<()> {
         tracing::info!(pipe = %pipe_name, "starting named pipe IPC server");
 
         let server_for_serve = server.clone();
-        let mut serve_handle =
-            tokio::task::spawn_blocking(move || server_for_serve.serve());
+        let mut serve_handle = tokio::task::spawn_blocking(move || server_for_serve.serve());
 
         tokio::select! {
             joined = &mut serve_handle => {

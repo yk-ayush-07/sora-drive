@@ -249,12 +249,7 @@ impl TestSource {
 }
 
 impl PlaceholderDataSource for TestSource {
-    fn fetch_range(
-        &self,
-        identity: &FileIdentity,
-        offset: i64,
-        length: i64,
-    ) -> Result<Vec<u8>> {
+    fn fetch_range(&self, identity: &FileIdentity, offset: i64, length: i64) -> Result<Vec<u8>> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
         {
             let mut log = self.fetch_log.lock().unwrap();
@@ -281,10 +276,9 @@ impl PlaceholderDataSource for TestSource {
         if start >= data.len() {
             return Ok(Vec::new());
         }
-        let end = start
-            .saturating_add(length.max(0) as usize)
-            .min(data.len());
-        self.fetch_bytes.fetch_add((end - start) as i64, Ordering::SeqCst);
+        let end = start.saturating_add(length.max(0) as usize).min(data.len());
+        self.fetch_bytes
+            .fetch_add((end - start) as i64, Ordering::SeqCst);
         Ok(data[start..end].to_vec())
     }
 
@@ -405,18 +399,18 @@ impl Mount {
     fn create_in(&self, dir: &Path, items: &[PlaceholderItem]) -> usize {
         self.placeholders
             .create_placeholders(dir, PROVIDER_ID, ACCOUNT_ID, items)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "CfCreatePlaceholders in {} failed: {e}",
-                    dir.display()
-                )
-            })
+            .unwrap_or_else(|e| panic!("CfCreatePlaceholders in {} failed: {e}", dir.display()))
     }
 
     fn create_file(&self, dir: &Path, id: &str, name: &str, data: &Arc<Vec<u8>>) -> PathBuf {
         self.source.add(id, data);
         let created = self.create_in(dir, &[item_file(id, name, data.len() as i64)]);
-        assert_eq!(created, 1, "expected one placeholder created in {}", dir.display());
+        assert_eq!(
+            created,
+            1,
+            "expected one placeholder created in {}",
+            dir.display()
+        );
         dir.join(name)
     }
 
@@ -493,7 +487,10 @@ impl Drop for Mount {
         }
         self.registered = false;
         let _ = std::fs::remove_dir_all(&self.root);
-        println!("[E2E] unmount+unregister complete root={}", self.root.display());
+        println!(
+            "[E2E] unmount+unregister complete root={}",
+            self.root.display()
+        );
     }
 }
 
@@ -522,20 +519,19 @@ fn mmap_read(path: &Path) -> std::result::Result<Vec<u8>, (i32, String)> {
             format!("CreateFile/File::open failed: {e}"),
         )
     })?;
-    let len = file.metadata().map_err(|e| (-1, format!("metadata failed: {e}")))?.len() as usize;
+    let len = file
+        .metadata()
+        .map_err(|e| (-1, format!("metadata failed: {e}")))?
+        .len() as usize;
     if len == 0 {
         return Ok(Vec::new());
     }
     let handle = HANDLE(file.as_raw_handle());
-    let mapping = unsafe {
-        CreateFileMappingW(handle, None, PAGE_READONLY, 0, 0, PCWSTR::null())
-    }
-    .map_err(|e| (win32_code(&e), format!("CreateFileMappingW failed: {e}")))?;
+    let mapping = unsafe { CreateFileMappingW(handle, None, PAGE_READONLY, 0, 0, PCWSTR::null()) }
+        .map_err(|e| (win32_code(&e), format!("CreateFileMappingW failed: {e}")))?;
     let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
     if view.Value.is_null() {
-        let code = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(-1);
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
         let message = format!("MapViewOfFile failed: {}", std::io::Error::last_os_error());
         let _ = unsafe { CloseHandle(mapping) };
         return Err((code, message));
@@ -567,7 +563,10 @@ fn t01_create_files_nested_folders_and_remove_dirs() {
         "folder placeholder docs"
     );
     let docs = m.path("docs");
-    assert!(docs.is_dir(), "folder placeholder must exist as a directory");
+    assert!(
+        docs.is_dir(),
+        "folder placeholder must exist as a directory"
+    );
     let a = m.create_file(&docs, "id-a", "a.bin", &data_a);
     assert_eq!(
         m.create_in(&docs, &[item_folder("id-inner", "inner")]),
@@ -603,10 +602,7 @@ fn t01_create_files_nested_folders_and_remove_dirs() {
     evidence("t01.read_dir.docs", format!("{docs_names:?}"));
     assert!(docs_names.contains(&"a.bin".to_string()));
     assert!(docs_names.contains(&"inner".to_string()));
-    assert_eq!(
-        read_names(&docs.join("inner")),
-        vec!["b.bin".to_string()]
-    );
+    assert_eq!(read_names(&docs.join("inner")), vec!["b.bin".to_string()]);
 
     // On-demand hydration through cldflt for both nested placeholders.
     assert_file_matches(&a, &data_a, "t01.docs/a.bin");
@@ -648,7 +644,10 @@ fn t01_create_files_nested_folders_and_remove_dirs() {
     );
     std::fs::remove_dir(m.path("emptydir")).expect("remove empty folder placeholder");
     assert!(!m.path("emptydir").exists());
-    evidence("t01.remove_empty_dir", "emptydir removed with std::fs::remove_dir");
+    evidence(
+        "t01.remove_empty_dir",
+        "emptydir removed with std::fs::remove_dir",
+    );
 
     report(
         "create_files_nested_folders_remove_dirs",
@@ -708,7 +707,10 @@ fn t02_read_write_and_local_modification() {
             m.source.fetch_bytes.load(Ordering::SeqCst)
         ),
     );
-    assert!(after.is_fully_hydrated, "reading must hydrate the placeholder");
+    assert!(
+        after.is_fully_hydrated,
+        "reading must hydrate the placeholder"
+    );
     assert!(
         after.on_disk_size >= data.len() as i64,
         "hydrated placeholder must allocate its bytes (on_disk={})",
@@ -762,8 +764,10 @@ fn t02_read_write_and_local_modification() {
             .write(true)
             .open(&mod_path)
             .expect("open hydrated placeholder for write");
-        f.seek(SeekFrom::Start(1000)).expect("seek into placeholder");
-        f.write_all(&replacement).expect("overwrite placeholder range");
+        f.seek(SeekFrom::Start(1000))
+            .expect("seek into placeholder");
+        f.write_all(&replacement)
+            .expect("overwrite placeholder range");
         f.sync_all().expect("flush placeholder write");
     }
     let mut expected = (*original).clone();
@@ -842,7 +846,10 @@ fn t02_read_write_and_local_modification() {
         Err(e) => {
             evidence(
                 "t02.write_dehydrated",
-                format!("open-for-write failed: {e:?} raw_os_error={:?}", e.raw_os_error()),
+                format!(
+                    "open-for-write failed: {e:?} raw_os_error={:?}",
+                    e.raw_os_error()
+                ),
             );
             report(
                 "write_to_dehydrated_placeholder",
@@ -877,10 +884,16 @@ fn t03_external_rename_delete_callbacks() {
     // ---- file rename ------------------------------------------------------
     let data = Arc::new(pattern(128 * 1024, 31));
     let src = m.create_file(&m.root, "id-ren", "ren_src.txt", &data);
-    m.placeholders.hydrate_file(&src).expect("hydrate ren_src.txt");
+    m.placeholders
+        .hydrate_file(&src)
+        .expect("hydrate ren_src.txt");
     let dst = m.path("ren_dst.txt");
     let renames_before = m.provider().rename_callback_count();
-    let move_out = cmd_run(&format!("move /y \"{}\" \"{}\"", src.display(), dst.display()));
+    let move_out = cmd_run(&format!(
+        "move /y \"{}\" \"{}\"",
+        src.display(),
+        dst.display()
+    ));
     assert!(
         move_out.status.success(),
         "external move failed: {:?}",
@@ -925,7 +938,9 @@ fn t03_external_rename_delete_callbacks() {
     // ---- file delete ------------------------------------------------------
     let del_data = Arc::new(pattern(64 * 1024, 32));
     let del_path = m.create_file(&m.root, "id-del", "del_me.txt", &del_data);
-    m.placeholders.hydrate_file(&del_path).expect("hydrate del_me.txt");
+    m.placeholders
+        .hydrate_file(&del_path)
+        .expect("hydrate del_me.txt");
     let deletes_before = m.provider().delete_callback_count();
     let del_out = cmd_run(&format!("del /f /q \"{}\"", del_path.display()));
     assert!(
@@ -937,7 +952,10 @@ fn t03_external_rename_delete_callbacks() {
         m.provider().delete_callback_count() > deletes_before
     });
     assert!(delete_fired, "NOTIFY_DELETE callback never fired for file");
-    assert!(!del_path.exists(), "file must be gone after external delete");
+    assert!(
+        !del_path.exists(),
+        "file must be gone after external delete"
+    );
     assert!(
         m.source.deleted.contains_key("id-del"),
         "on_delete must receive the deleted file identity"
@@ -964,7 +982,9 @@ fn t03_external_rename_delete_callbacks() {
     );
     let child_data = Arc::new(pattern(32 * 1024, 33));
     let child = m.create_file(&m.path("ext_dir"), "id-child", "child.bin", &child_data);
-    m.placeholders.hydrate_file(&child).expect("hydrate child.bin");
+    m.placeholders
+        .hydrate_file(&child)
+        .expect("hydrate child.bin");
     let dir_dst = m.path("ext_dir_renamed");
     let dir_renames_before = m.provider().rename_callback_count();
     let dir_move = cmd_run(&format!(
@@ -1002,7 +1022,11 @@ fn t03_external_rename_delete_callbacks() {
     );
     evidence(
         "t03.rename_folder_target",
-        format!("recorded={} expected={}", dir_target.display(), dir_dst.display()),
+        format!(
+            "recorded={} expected={}",
+            dir_target.display(),
+            dir_dst.display()
+        ),
     );
 
     // ---- folder delete (recursive, external) ------------------------------
@@ -1039,7 +1063,9 @@ fn t03_external_rename_delete_callbacks() {
     // ---- ACK failure mapping (delete) -------------------------------------
     let deny_data = Arc::new(pattern(8 * 1024, 34));
     let deny = m.create_file(&m.root, "id-deny", "deny_delete.txt", &deny_data);
-    m.placeholders.hydrate_file(&deny).expect("hydrate deny_delete.txt");
+    m.placeholders
+        .hydrate_file(&deny)
+        .expect("hydrate deny_delete.txt");
     m.source.fail_delete.store(true, Ordering::SeqCst);
     let denied = cmd_run(&format!("del /f /q \"{}\"", deny.display()));
     let denied_stderr = String::from_utf8_lossy(&denied.stderr).to_ascii_lowercase();
@@ -1067,7 +1093,10 @@ fn t03_external_rename_delete_callbacks() {
     );
     m.source.fail_delete.store(false, Ordering::SeqCst);
     let retry = cmd_run(&format!("del /f /q \"{}\"", deny.display()));
-    assert!(retry.status.success(), "delete must succeed after clearing failure injection");
+    assert!(
+        retry.status.success(),
+        "delete must succeed after clearing failure injection"
+    );
     assert!(!deny.exists());
     report(
         "ack_delete_failure_mapping",
@@ -1079,7 +1108,9 @@ fn t03_external_rename_delete_callbacks() {
     // ---- ACK failure mapping (rename) -------------------------------------
     let deny_ren_data = Arc::new(pattern(8 * 1024, 35));
     let deny_ren = m.create_file(&m.root, "id-denyren", "deny_rename.txt", &deny_ren_data);
-    m.placeholders.hydrate_file(&deny_ren).expect("hydrate deny_rename.txt");
+    m.placeholders
+        .hydrate_file(&deny_ren)
+        .expect("hydrate deny_rename.txt");
     m.source.fail_rename.store(true, Ordering::SeqCst);
     let deny_dst = m.path("deny_rename_denied.txt");
     let denied_move = cmd_run(&format!(
@@ -1238,11 +1269,7 @@ fn t05_seek_offsets() {
         let mut buf = vec![0u8; *len];
         file.read_exact(&mut buf)
             .unwrap_or_else(|e| panic!("{name}: read_exact at {offset}+{len} failed: {e}"));
-        assert_bytes_eq(
-            name,
-            &data[*offset as usize..*offset as usize + *len],
-            &buf,
-        );
+        assert_bytes_eq(name, &data[*offset as usize..*offset as usize + *len], &buf);
         let after = m.status(&path);
         evidence(
             &format!("t05.{name}"),
@@ -1299,7 +1326,8 @@ fn t05_seek_offsets() {
     let fetches_at_hydration = m.source.fetch_calls.load(Ordering::SeqCst);
     for (name, offset, len) in cases {
         let mut file = File::open(&hydrated_path).expect("open hydrated");
-        file.seek(SeekFrom::Start(*offset as u64)).expect("seek hydrated");
+        file.seek(SeekFrom::Start(*offset as u64))
+            .expect("seek hydrated");
         let mut buf = vec![0u8; *len];
         file.read_exact(&mut buf).expect("read hydrated");
         assert_bytes_eq(
@@ -1348,24 +1376,26 @@ fn t06_concurrent_access() {
         let path = path.clone();
         let barrier = barrier.clone();
         let data = data.clone();
-        readers.push(std::thread::spawn(move || -> std::result::Result<(), String> {
-            let (start, len) = if i % 2 == 0 {
-                (3 * MIB + 100 * i, 2 * MIB)
-            } else {
-                ((i / 2) * MIB, 512 * 1024)
-            };
-            barrier.wait();
-            let mut file = File::open(&path).map_err(|e| format!("thread {i} open: {e}"))?;
-            file.seek(SeekFrom::Start(start as u64))
-                .map_err(|e| format!("thread {i} seek: {e}"))?;
-            let mut buf = vec![0u8; len];
-            file.read_exact(&mut buf)
-                .map_err(|e| format!("thread {i} read {start}+{len}: {e}"))?;
-            if buf != data[start..start + len] {
-                return Err(format!("thread {i} data mismatch at {start}+{len}"));
-            }
-            Ok(())
-        }));
+        readers.push(std::thread::spawn(
+            move || -> std::result::Result<(), String> {
+                let (start, len) = if i % 2 == 0 {
+                    (3 * MIB + 100 * i, 2 * MIB)
+                } else {
+                    ((i / 2) * MIB, 512 * 1024)
+                };
+                barrier.wait();
+                let mut file = File::open(&path).map_err(|e| format!("thread {i} open: {e}"))?;
+                file.seek(SeekFrom::Start(start as u64))
+                    .map_err(|e| format!("thread {i} seek: {e}"))?;
+                let mut buf = vec![0u8; len];
+                file.read_exact(&mut buf)
+                    .map_err(|e| format!("thread {i} read {start}+{len}: {e}"))?;
+                if buf != data[start..start + len] {
+                    return Err(format!("thread {i} data mismatch at {start}+{len}"));
+                }
+                Ok(())
+            },
+        ));
     }
     let mut failures = Vec::new();
     for handle in readers {
@@ -1375,7 +1405,10 @@ fn t06_concurrent_access() {
             Err(_) => failures.push("reader thread panicked".to_string()),
         }
     }
-    assert!(failures.is_empty(), "concurrent read failures: {failures:#?}");
+    assert!(
+        failures.is_empty(),
+        "concurrent read failures: {failures:#?}"
+    );
     let full = std::fs::read(&path).expect("read concurrent.bin");
     assert_bytes_eq("t06.concurrent_reads", &data, &full);
     evidence(
@@ -1398,7 +1431,12 @@ fn t06_concurrent_access() {
     let mut targets = Vec::new();
     for i in 0..4usize {
         let data = Arc::new(pattern(128 * 1024, 70 + i as u64));
-        let path = m.create_file(&m.root, &format!("id-w{i}"), &format!("write_{i}.bin"), &data);
+        let path = m.create_file(
+            &m.root,
+            &format!("id-w{i}"),
+            &format!("write_{i}.bin"),
+            &data,
+        );
         m.placeholders
             .hydrate_file(&path)
             .unwrap_or_else(|e| panic!("hydrate write_{i}.bin failed: {e}"));
@@ -1409,18 +1447,20 @@ fn t06_concurrent_access() {
     let mut writers = Vec::new();
     for (i, path, new_data) in targets.clone() {
         let barrier = write_barrier.clone();
-        writers.push(std::thread::spawn(move || -> std::result::Result<(), String> {
-            barrier.wait();
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(|e| format!("writer {i} open: {e}"))?;
-            file.write_all(&new_data)
-                .map_err(|e| format!("writer {i} write: {e}"))?;
-            file.sync_all()
-                .map_err(|e| format!("writer {i} flush: {e}"))?;
-            Ok(())
-        }));
+        writers.push(std::thread::spawn(
+            move || -> std::result::Result<(), String> {
+                barrier.wait();
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| format!("writer {i} open: {e}"))?;
+                file.write_all(&new_data)
+                    .map_err(|e| format!("writer {i} write: {e}"))?;
+                file.sync_all()
+                    .map_err(|e| format!("writer {i} flush: {e}"))?;
+                Ok(())
+            },
+        ));
     }
     let mut failures = Vec::new();
     for handle in writers {
@@ -1430,7 +1470,10 @@ fn t06_concurrent_access() {
             Err(_) => failures.push("writer thread panicked".to_string()),
         }
     }
-    assert!(failures.is_empty(), "concurrent write failures: {failures:#?}");
+    assert!(
+        failures.is_empty(),
+        "concurrent write failures: {failures:#?}"
+    );
     for (i, path, new_data) in &targets {
         assert_file_matches(path, new_data, &format!("t06.write_{i}_after"));
         evidence(
@@ -1451,21 +1494,26 @@ fn t06_concurrent_access() {
     for i in 0..4usize {
         let root = m.root.clone();
         let barrier = local_barrier.clone();
-        creators.push(std::thread::spawn(move || -> std::result::Result<(), String> {
-            let payload = pattern(256 * 1024, 900 + i as u64);
-            let path = root.join(format!("local_thread_{i}.bin"));
-            barrier.wait();
-            let mut file = File::create(&path).map_err(|e| format!("creator {i}: {e}"))?;
-            for chunk in payload.chunks(16 * 1024) {
-                file.write_all(chunk).map_err(|e| format!("creator {i} write: {e}"))?;
-            }
-            file.sync_all().map_err(|e| format!("creator {i} flush: {e}"))?;
-            let read_back = std::fs::read(&path).map_err(|e| format!("creator {i} read: {e}"))?;
-            if read_back != payload {
-                return Err(format!("creator {i} data mismatch"));
-            }
-            Ok(())
-        }));
+        creators.push(std::thread::spawn(
+            move || -> std::result::Result<(), String> {
+                let payload = pattern(256 * 1024, 900 + i as u64);
+                let path = root.join(format!("local_thread_{i}.bin"));
+                barrier.wait();
+                let mut file = File::create(&path).map_err(|e| format!("creator {i}: {e}"))?;
+                for chunk in payload.chunks(16 * 1024) {
+                    file.write_all(chunk)
+                        .map_err(|e| format!("creator {i} write: {e}"))?;
+                }
+                file.sync_all()
+                    .map_err(|e| format!("creator {i} flush: {e}"))?;
+                let read_back =
+                    std::fs::read(&path).map_err(|e| format!("creator {i} read: {e}"))?;
+                if read_back != payload {
+                    return Err(format!("creator {i} data mismatch"));
+                }
+                Ok(())
+            },
+        ));
     }
     let mut failures = Vec::new();
     for handle in creators {
@@ -1475,7 +1523,10 @@ fn t06_concurrent_access() {
             Err(_) => failures.push("creator thread panicked".to_string()),
         }
     }
-    assert!(failures.is_empty(), "concurrent local create failures: {failures:#?}");
+    assert!(
+        failures.is_empty(),
+        "concurrent local create failures: {failures:#?}"
+    );
     report(
         "concurrent_local_file_creation",
         "PASS",
@@ -1590,8 +1641,16 @@ fn t08_metadata_timestamps_and_dehydrate_rehydrate() {
         ),
     );
     assert_eq!(meta.len(), data.len() as u64);
-    assert_ne!(attrs & FILE_ATTRIBUTE_REPARSE_POINT, 0, "placeholder reparse point");
-    assert_ne!(attrs & FILE_ATTRIBUTE_OFFLINE, 0, "dehydrated placeholder is OFFLINE");
+    assert_ne!(
+        attrs & FILE_ATTRIBUTE_REPARSE_POINT,
+        0,
+        "placeholder reparse point"
+    );
+    assert_ne!(
+        attrs & FILE_ATTRIBUTE_OFFLINE,
+        0,
+        "dehydrated placeholder is OFFLINE"
+    );
     assert!(
         (modified_unix - KNOWN_UNIX).abs() <= 2,
         "modified timestamp mismatch: {modified_unix} vs {KNOWN_UNIX}"
@@ -1602,8 +1661,12 @@ fn t08_metadata_timestamps_and_dehydrate_rehydrate() {
     );
 
     // Pin -> attributes PINNED; unpin -> attributes UNPINNED.
-    m.placeholders.hydrate_file(&path).expect("hydrate + pin meta.txt");
-    let pinned_attrs = std::fs::metadata(&path).expect("metadata pinned").file_attributes();
+    m.placeholders
+        .hydrate_file(&path)
+        .expect("hydrate + pin meta.txt");
+    let pinned_attrs = std::fs::metadata(&path)
+        .expect("metadata pinned")
+        .file_attributes();
     let pinned_status = m.status(&path);
     evidence(
         "t08.pinned",
@@ -1619,11 +1682,17 @@ fn t08_metadata_timestamps_and_dehydrate_rehydrate() {
         0,
         "CfSetPinState(PINNED) must set FILE_ATTRIBUTE_PINNED"
     );
-    assert_eq!(pinned_attrs & FILE_ATTRIBUTE_OFFLINE, 0, "hydrated file is not OFFLINE");
+    assert_eq!(
+        pinned_attrs & FILE_ATTRIBUTE_OFFLINE,
+        0,
+        "hydrated file is not OFFLINE"
+    );
     assert!(pinned_status.is_fully_hydrated);
 
     m.placeholders.unpin_file(&path).expect("unpin meta.txt");
-    let unpinned_attrs = std::fs::metadata(&path).expect("metadata unpinned").file_attributes();
+    let unpinned_attrs = std::fs::metadata(&path)
+        .expect("metadata unpinned")
+        .file_attributes();
     evidence(
         "t08.unpinned",
         format!(
@@ -1638,9 +1707,13 @@ fn t08_metadata_timestamps_and_dehydrate_rehydrate() {
         "CfSetPinState(UNPINNED) must set FILE_ATTRIBUTE_UNPINNED"
     );
 
-    m.placeholders.dehydrate_file(&path).expect("dehydrate meta.txt");
+    m.placeholders
+        .dehydrate_file(&path)
+        .expect("dehydrate meta.txt");
     let after_dehydrate = m.status(&path);
-    let dehydrated_attrs = std::fs::metadata(&path).expect("metadata dehydrated").file_attributes();
+    let dehydrated_attrs = std::fs::metadata(&path)
+        .expect("metadata dehydrated")
+        .file_attributes();
     evidence(
         "t08.dehydrated",
         format!(
@@ -1651,7 +1724,11 @@ fn t08_metadata_timestamps_and_dehydrate_rehydrate() {
             after_dehydrate.is_fully_hydrated
         ),
     );
-    assert_ne!(dehydrated_attrs & FILE_ATTRIBUTE_OFFLINE, 0, "dehydrated is OFFLINE");
+    assert_ne!(
+        dehydrated_attrs & FILE_ATTRIBUTE_OFFLINE,
+        0,
+        "dehydrated is OFFLINE"
+    );
     assert!(!after_dehydrate.is_fully_hydrated);
     assert_eq!(after_dehydrate.file_size, data.len() as i64);
     assert_eq!(after_dehydrate.on_disk_size, 0);
@@ -1660,7 +1737,9 @@ fn t08_metadata_timestamps_and_dehydrate_rehydrate() {
     assert_file_matches(&path, &data, "t08.rehydrated");
     let rehydrated = m.status(&path);
     assert!(rehydrated.is_fully_hydrated);
-    let rehydrated_attrs = std::fs::metadata(&path).expect("metadata rehydrated").file_attributes();
+    let rehydrated_attrs = std::fs::metadata(&path)
+        .expect("metadata rehydrated")
+        .file_attributes();
     assert_eq!(rehydrated_attrs & FILE_ATTRIBUTE_OFFLINE, 0);
     evidence(
         "t08.rehydrated",
@@ -1795,7 +1874,10 @@ fn t10_unicode_names() {
     expected.insert(folder_name.to_string());
 
     let observed: BTreeSet<String> = read_names(&m.root).into_iter().collect();
-    assert_eq!(observed, expected, "unicode names must round-trip through read_dir");
+    assert_eq!(
+        observed, expected,
+        "unicode names must round-trip through read_dir"
+    );
     assert_eq!(
         read_names(&folder_path),
         vec!["写真_日本語_🎨.png".to_string()]
@@ -1828,7 +1910,10 @@ fn t11_long_paths_probe() {
     let deep = m.root.join(&rel);
     let deep_len = deep.to_string_lossy().len();
     println!("MARKER|long_path_len={deep_len}");
-    assert!(deep_len > 280, "probe path must exceed 280 chars, got {deep_len}");
+    assert!(
+        deep_len > 280,
+        "probe path must exceed 280 chars, got {deep_len}"
+    );
 
     let deep_dir = match std::fs::create_dir_all(&deep) {
         Ok(()) => {
@@ -1855,7 +1940,10 @@ fn t11_long_paths_probe() {
         report(
             "long_path_local_file",
             "FAIL",
-            format!("std::fs::write at len={} failed: {e}", local_path.to_string_lossy().len()),
+            format!(
+                "std::fs::write at len={} failed: {e}",
+                local_path.to_string_lossy().len()
+            ),
         );
         return;
     }
@@ -1890,9 +1978,12 @@ fn t11_long_paths_probe() {
     let payload = Arc::new(pattern(32 * 1024, 141));
     m.source.add("id-deep", &payload);
     let item = item_file("id-deep", "deep_cloud.bin", payload.len() as i64);
-    let plain_attempt =
-        m.placeholders
-            .create_placeholders(&deep_dir, PROVIDER_ID, ACCOUNT_ID, &[item.clone()]);
+    let plain_attempt = m.placeholders.create_placeholders(
+        &deep_dir,
+        PROVIDER_ID,
+        ACCOUNT_ID,
+        std::slice::from_ref(&item),
+    );
     let mut created_via = "plain";
     let mut plain_error = String::new();
     let created = match plain_attempt {
@@ -2131,11 +2222,13 @@ fn t13_disconnect_remount_lifecycle() {
 
     let fetches_before = m.source.fetch_calls.load(Ordering::SeqCst);
     m.provider().disconnect();
-    assert!(!m.provider().is_connected(), "disconnect must clear connected state");
+    assert!(
+        !m.provider().is_connected(),
+        "disconnect must clear connected state"
+    );
     let resident = std::fs::read(&persisted).expect("read hydrated file while disconnected");
     assert_bytes_eq("t13.disconnected_read", &data, &resident);
-    let fetches_while_disconnected =
-        m.source.fetch_calls.load(Ordering::SeqCst) - fetches_before;
+    let fetches_while_disconnected = m.source.fetch_calls.load(Ordering::SeqCst) - fetches_before;
     evidence(
         "t13.disconnected",
         format!(
@@ -2355,7 +2448,9 @@ fn t14_fetch_placeholders_population_probe() {
                     format!(
                         "sha256={} identity={:?}",
                         sha256_hex(&bytes),
-                        m.placeholders.try_read_file_identity(&path).map(|i| i.file_id)
+                        m.placeholders
+                            .try_read_file_identity(&path)
+                            .map(|i| i.file_id)
                     ),
                 );
                 assert_eq!(
@@ -2404,4 +2499,3 @@ fn t14_fetch_placeholders_population_probe() {
         );
     }
 }
-

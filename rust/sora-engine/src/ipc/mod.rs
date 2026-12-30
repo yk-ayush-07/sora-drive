@@ -49,11 +49,23 @@ pub enum IpcRequest {
     Ping,
     GetStatus,
     GetPerformanceSnapshot,
-    SetWorkloadProfile { profile: String },
-    PinGame { folder_path: String, game_name: String },
-    UnpinGame { folder_path: String },
-    VerifyGameReadiness { folder_path: String, game_name: String },
-    HydrateGame { folder_path: String },
+    SetWorkloadProfile {
+        profile: String,
+    },
+    PinGame {
+        folder_path: String,
+        game_name: String,
+    },
+    UnpinGame {
+        folder_path: String,
+    },
+    VerifyGameReadiness {
+        folder_path: String,
+        game_name: String,
+    },
+    HydrateGame {
+        folder_path: String,
+    },
     PauseBackgroundSync,
     ResumeBackgroundSync,
     EnterOfflineMode,
@@ -325,7 +337,8 @@ impl EngineService {
             cached_files,
             self.gaming.pinned_game_count(),
         );
-        self.metrics.set_active_profile(self.scheduler.active_profile());
+        self.metrics
+            .set_active_profile(self.scheduler.active_profile());
         self.metrics
             .set_detected_workload(self.scheduler.detected_workload());
         self.metrics.set_background_sync_status(self.queue.status());
@@ -383,8 +396,7 @@ impl EngineService {
                 // Live queue/engine counters the collector cannot poll itself.
                 snapshot.pending_sync_ops = self.queue.len();
                 if let Some(engine) = &self.sync_engine {
-                    snapshot.pending_write_back_bytes =
-                        engine.pending_bytes().max(0) as u64;
+                    snapshot.pending_write_back_bytes = engine.pending_bytes().max(0) as u64;
                 }
                 serde_json::to_value(&snapshot)
                     .map_err(|e| format!("snapshot serialization failed: {e}"))
@@ -445,8 +457,9 @@ impl EngineService {
                 folder_path,
                 game_name,
             } => {
-                let report =
-                    self.gaming.verify_game_readiness(Path::new(folder_path), game_name);
+                let report = self
+                    .gaming
+                    .verify_game_readiness(Path::new(folder_path), game_name);
                 serde_json::to_value(&report)
                     .map_err(|e| format!("readiness serialization failed: {e}"))
             }
@@ -458,22 +471,30 @@ impl EngineService {
             IpcRequest::PauseBackgroundSync => {
                 self.queue.pause();
                 self.refresh_telemetry_context();
-                Ok(json!({ "background_sync_paused": true, "offline_mode": self.queue.is_offline() }))
+                Ok(
+                    json!({ "background_sync_paused": true, "offline_mode": self.queue.is_offline() }),
+                )
             }
             IpcRequest::ResumeBackgroundSync => {
                 self.queue.resume();
                 self.refresh_telemetry_context();
-                Ok(json!({ "background_sync_paused": false, "offline_mode": self.queue.is_offline() }))
+                Ok(
+                    json!({ "background_sync_paused": false, "offline_mode": self.queue.is_offline() }),
+                )
             }
             IpcRequest::EnterOfflineMode => {
                 self.queue.enter_offline();
                 self.refresh_telemetry_context();
-                Ok(json!({ "offline_mode": true, "background_sync_paused": self.queue.is_paused() }))
+                Ok(
+                    json!({ "offline_mode": true, "background_sync_paused": self.queue.is_paused() }),
+                )
             }
             IpcRequest::ExitOfflineMode => {
                 self.queue.exit_offline();
                 self.refresh_telemetry_context();
-                Ok(json!({ "offline_mode": false, "background_sync_paused": self.queue.is_paused() }))
+                Ok(
+                    json!({ "offline_mode": false, "background_sync_paused": self.queue.is_paused() }),
+                )
             }
             IpcRequest::VerifyCacheIntegrity => match &self.cache {
                 Some(cache) => {
@@ -664,8 +685,7 @@ fn call_windows(pipe_name: &str, request: &IpcRequest) -> Result<IpcResponse> {
     }
     let mut body = vec![0u8; len];
     read_exact(pipe.0, &mut body)?;
-    let value: Value =
-        serde_json::from_slice(&body).map_err(|e| SoraError::Json(e.to_string()))?;
+    let value: Value = serde_json::from_slice(&body).map_err(|e| SoraError::Json(e.to_string()))?;
     Ok(IpcResponse {
         id: value.get("id").and_then(Value::as_u64).unwrap_or(id),
         result: value.get("result").cloned(),
@@ -696,10 +716,7 @@ fn open_client_pipe(pipe_name: &str) -> Result<PipeHandle> {
         OPEN_EXISTING,
     };
 
-    let wide: Vec<u16> = pipe_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -711,7 +728,7 @@ fn open_client_pipe(pipe_name: &str) -> Result<PipeHandle> {
             HANDLE::default(),
         )
     }
-    .map_err(|e| io_error_from_windows(e))?;
+    .map_err(io_error_from_windows)?;
     Ok(PipeHandle(handle))
 }
 
@@ -724,7 +741,7 @@ const GENERIC_WRITE_CONST: u32 = 0x4000_0000;
 fn io_error_from_windows(error: windows::core::Error) -> SoraError {
     // HRESULT_FROM_WIN32 packs the Win32 code in the low 16 bits.
     let code = error.code().0 & 0xFFFF;
-    SoraError::Io(std::io::Error::from_raw_os_error(code as i32))
+    SoraError::Io(std::io::Error::from_raw_os_error(code))
 }
 
 /// Current-user-only security descriptor for the pipe (`D:P(A;;GA;;;<SID>)`).
@@ -738,14 +755,14 @@ struct CurrentUserSecurity {
 impl CurrentUserSecurity {
     fn new() -> Result<CurrentUserSecurity> {
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{BOOL, CloseHandle, LocalFree, HLOCAL};
+        use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HLOCAL};
         use windows::Win32::Security::Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             SDDL_REVISION_1,
         };
         use windows::Win32::Security::{
-            GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-            TOKEN_USER, TokenUser,
+            GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+            TOKEN_USER,
         };
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -755,15 +772,7 @@ impl CurrentUserSecurity {
             .map_err(io_error_from_windows)?;
         let sid_string = (|| -> Result<String> {
             let mut needed: u32 = 0;
-            let _ = unsafe {
-                GetTokenInformation(
-                    token,
-                    TokenUser,
-                    None,
-                    0,
-                    &mut needed,
-                )
-            };
+            let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
             if needed == 0 {
                 return Err(SoraError::Internal(
                     "GetTokenInformation(TokenUser) size query failed".to_string(),
@@ -783,8 +792,7 @@ impl CurrentUserSecurity {
             let token_user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
             let sid = token_user.User.Sid;
             let mut sid_ptr = windows::core::PWSTR::null();
-            unsafe { ConvertSidToStringSidW(sid, &mut sid_ptr) }
-                .map_err(io_error_from_windows)?;
+            unsafe { ConvertSidToStringSidW(sid, &mut sid_ptr) }.map_err(io_error_from_windows)?;
             let text = unsafe { sid_ptr.to_string() }.unwrap_or_default();
             let _ = unsafe { LocalFree(HLOCAL(sid_ptr.0 as *mut std::ffi::c_void)) };
             if text.is_empty() {
@@ -844,10 +852,7 @@ fn create_pipe(
         CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
-    let wide: Vec<u16> = pipe_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
@@ -1150,8 +1155,8 @@ mod tests {
             }
         );
 
-        let (_id, req) = parse_request(&json!({"id": 1, "method": "Ping"}))
-            .expect("parse ping without params");
+        let (_id, req) =
+            parse_request(&json!({"id": 1, "method": "Ping"})).expect("parse ping without params");
         assert_eq!(req, IpcRequest::Ping);
 
         assert!(parse_request(&json!({"method": "Explode"})).is_err());
@@ -1233,7 +1238,10 @@ mod tests {
         )
         .expect("SetWorkloadProfile over pipe");
         assert!(profile.is_ok(), "profile error: {:?}", profile.error);
-        assert_eq!(profile.result.expect("profile result")["active_profile"], "Gaming");
+        assert_eq!(
+            profile.result.expect("profile result")["active_profile"],
+            "Gaming"
+        );
 
         let snapshot2 = call(&pipe_name, &IpcRequest::GetPerformanceSnapshot)
             .expect("snapshot after profile change");
@@ -1245,7 +1253,10 @@ mod tests {
 
         let status = call(&pipe_name, &IpcRequest::GetStatus).expect("GetStatus over pipe");
         assert!(status.is_ok());
-        assert_eq!(status.result.expect("status")["background_sync_paused"], true);
+        assert_eq!(
+            status.result.expect("status")["background_sync_paused"],
+            true
+        );
 
         let shutdown = call(&pipe_name, &IpcRequest::Shutdown).expect("Shutdown over pipe");
         assert!(shutdown.is_ok());
