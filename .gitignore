@@ -37,6 +37,6 @@ rust/target/
 *.db-wal
 *.db-shm
 .sora-cache/
-cache/
+/cache/
 *.tmp
 *.bak
