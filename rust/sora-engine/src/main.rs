@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sora_engine::cache::HybridCacheManager;
-use sora_engine::config::SoraDriveConfig;
+use sora_engine::cloud_storage::{CloudStorageClient, GcsStorageClient, DEFAULT_GCS_BASE_URL};
+use sora_engine::config::{CloudAccountConfig, SoraDriveConfig};
 use sora_engine::error::{Result, SoraError};
 use sora_engine::gaming::GamingModeManager;
 use sora_engine::integrity::get_or_create_cache_key;
@@ -239,6 +240,70 @@ mod ctrl_c_windows {
     }
 }
 
+/// Pure selection helper for a GCS account's `(bucket, credentials_path)`.
+/// Returns `None` for non-GCS accounts, empty buckets, or missing credentials.
+fn resolve_gcs_target<'a>(
+    account: &'a CloudAccountConfig,
+    adc_env: Option<&'a str>,
+) -> Option<(&'a str, &'a str)> {
+    if account.provider_id != "gcs" {
+        return None;
+    }
+    let bucket = account.gcs_bucket.as_deref().map(str::trim)?;
+    if bucket.is_empty() {
+        return None;
+    }
+    let credentials_path = account
+        .gcs_credentials_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| adc_env.map(str::trim).filter(|p| !p.is_empty()))?;
+    Some((bucket, credentials_path))
+}
+
+/// Builds a config-driven `CloudResolver` backed by `GcsStorageClient`.
+///
+/// Only configured GCS accounts with a non-empty bucket and an external
+/// credentials path (from account config or `GOOGLE_APPLICATION_CREDENTIALS`)
+/// are resolved once at startup. Non-GCS accounts, missing buckets, or
+/// missing/unusable credentials return `None` honestly so recovered
+/// `WriteBack` writes remain pending locally instead of being dropped.
+/// No credentials are embedded, and no tokens/secrets are logged.
+fn build_cloud_resolver(accounts: &[CloudAccountConfig]) -> CloudResolver {
+    let adc_env = std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok();
+    let mut clients: std::collections::HashMap<String, Arc<dyn CloudStorageClient>> =
+        std::collections::HashMap::new();
+
+    for account in accounts {
+        if account.provider_id != "gcs" {
+            continue;
+        }
+        let Some((bucket, path)) = resolve_gcs_target(account, adc_env.as_deref()) else {
+            tracing::warn!(
+                account = %account.account_id,
+                "gcs account missing bucket or credentials path; writes stay pending locally"
+            );
+            continue;
+        };
+        match GcsStorageClient::with_credentials_path(DEFAULT_GCS_BASE_URL, bucket, Path::new(path))
+        {
+            Ok(client) => {
+                clients.insert(account.account_id.clone(), Arc::new(client));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    account = %account.account_id,
+                    path = %path,
+                    "gcs credentials unusable; writes stay pending locally: {e}"
+                );
+            }
+        }
+    }
+
+    Arc::new(move |id: &str| clients.get(id).cloned())
+}
+
 fn run() -> Result<()> {
     let args = match parse_args(std::env::args().skip(1))? {
         Some(args) => args,
@@ -302,11 +367,11 @@ fn run() -> Result<()> {
         })?,
     );
 
-    // No cloud accounts are configured at process start (accounts live in
-    // the persisted config; wiring live GCS clients here is a later phase),
-    // so the resolver honestly reports "no client" per account: recovered
-    // WriteBack writes stay pending locally instead of being dropped.
-    let resolver: CloudResolver = Arc::new(|_account_id: &str| None);
+    // Wire configured cloud accounts into the resolver. Accounts that are
+    // non-GCS, missing a bucket, or lacking usable external credentials
+    // resolve to None honestly: recovered WriteBack writes stay pending
+    // locally instead of being dropped.
+    let resolver = build_cloud_resolver(&config.accounts);
 
     let io_engine = IoEngine::new(IoEngineConfig::default())?;
     let cpu_permits = io_engine.cpu_permits();
@@ -415,5 +480,86 @@ fn main() {
         eprintln!("sora-engine failed: {error}");
         eprintln!("{USAGE}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::fs;
+
+    fn account(
+        provider_id: &str,
+        gcs_bucket: Option<&str>,
+        gcs_credentials_path: Option<&str>,
+    ) -> CloudAccountConfig {
+        CloudAccountConfig {
+            account_id: "test-account".to_string(),
+            provider_id: provider_id.to_string(),
+            gcs_bucket: gcs_bucket.map(|s| s.to_string()),
+            gcs_credentials_path: gcs_credentials_path.map(|s| s.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_gcs_target_selects_configured_or_adc_path() {
+        let with_explicit = account("gcs", Some("my-bucket"), Some("C:\\keys\\sa.json"));
+        assert_eq!(
+            resolve_gcs_target(&with_explicit, Some("C:\\keys\\adc.json")),
+            Some(("my-bucket", "C:\\keys\\sa.json"))
+        );
+
+        let with_adc = account("gcs", Some("my-bucket"), None);
+        assert_eq!(
+            resolve_gcs_target(&with_adc, Some("C:\\keys\\adc.json")),
+            Some(("my-bucket", "C:\\keys\\adc.json"))
+        );
+
+        let non_gcs = account("google-drive", Some("my-bucket"), Some("C:\\keys\\sa.json"));
+        assert_eq!(resolve_gcs_target(&non_gcs, None), None);
+
+        let empty_bucket = account("gcs", Some("  "), Some("C:\\keys\\sa.json"));
+        assert_eq!(resolve_gcs_target(&empty_bucket, None), None);
+
+        let no_creds = account("gcs", Some("my-bucket"), Some(""));
+        assert_eq!(resolve_gcs_target(&no_creds, None), None);
+    }
+
+    #[test]
+    fn build_cloud_resolver_non_gcs_returns_none() {
+        let accounts = vec![account("google-drive", None, None)];
+        let resolver = build_cloud_resolver(&accounts);
+        assert!(resolver("test-account").is_none());
+        assert!(resolver("other-account").is_none());
+    }
+
+    #[test]
+    fn build_cloud_resolver_gcs_empty_bucket_returns_none() {
+        let accounts = vec![account("gcs", Some(""), None)];
+        let resolver = build_cloud_resolver(&accounts);
+        assert!(resolver("test-account").is_none());
+    }
+
+    #[test]
+    fn build_cloud_resolver_gcs_missing_or_invalid_credentials_returns_none() {
+        let missing = vec![account(
+            "gcs",
+            Some("my-bucket"),
+            Some("C:\\does-not-exist\\sora-missing-key.json"),
+        )];
+        assert!(build_cloud_resolver(&missing)("test-account").is_none());
+
+        let dir = env::temp_dir().join(format!("sora-resolver-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad_json = dir.join("invalid.json");
+        fs::write(&bad_json, "{not valid json").expect("write invalid json fixture");
+
+        let invalid = vec![account("gcs", Some("my-bucket"), bad_json.to_str())];
+        assert!(build_cloud_resolver(&invalid)("test-account").is_none());
+
+        let _ = fs::remove_file(&bad_json);
+        let _ = fs::remove_dir(&dir);
     }
 }

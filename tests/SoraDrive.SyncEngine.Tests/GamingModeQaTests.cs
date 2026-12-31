@@ -146,7 +146,8 @@ public sealed class GamingModeQaTests : IDisposable
             _gameProcess = process;
 
             bool detected = await WaitForAsync(
-                () => manager.IsGamingModeActive, timeoutMs: 10000);
+                () => manager.IsGamingModeActive && _paused && uploadQueue.IsBackgroundSyncPaused,
+                timeoutMs: 10000);
             Assert.True(detected,
                 "GamingModeManager did not detect the live disposable game process " +
                 "via the real DefaultEnumerateProcesses enumerator");
