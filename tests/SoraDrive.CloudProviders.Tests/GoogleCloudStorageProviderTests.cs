@@ -95,7 +95,9 @@ public sealed class GoogleCloudStorageProviderTests
         Assert.Contains("name=new.txt", req.Uri);
         Assert.Contains("ifGenerationMatch=0", req.Uri);
         Assert.Equal(payload, req.Body);
-        Assert.Equal(md5, req.ContentMd5);
+        // Streaming media upload computes MD5 incrementally on the fly and verifies
+        // it post-response via VerifyMd5 instead of pre-buffering the whole payload.
+        Assert.Null(req.ContentMd5);
 
         Assert.Equal("new.txt", item.Id);
         Assert.Equal("1710000000000099", item.Generation);
@@ -359,6 +361,105 @@ public sealed class GoogleCloudStorageProviderTests
                 return contentValues.FirstOrDefault();
             return null;
         }
+    }
+
+    [Fact]
+    public async Task UploadResumableAsync_WithExistingRemoteFileAndGeneration_SendsIfGenerationMatchAndHandles412()
+    {
+        var captured = new List<CapturedRequest>();
+        var handler = new FakeHandler(req =>
+        {
+            if (req.Method == "POST" && req.Uri.Contains("uploadType=resumable", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.PreconditionFailed) { Content = new StringContent("precondition failed") };
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }, captured);
+        var provider = CreateProvider(handler);
+
+        byte[] payload = Encoding.UTF8.GetBytes("updated content");
+        await using var ms = new MemoryStream(payload);
+
+        await Assert.ThrowsAsync<CloudPreconditionFailedException>(() =>
+            provider.UploadResumableAsync(
+                "root",
+                "existing.txt",
+                ms,
+                payload.Length,
+                existingRemoteFileId: "my-bucket/existing.txt",
+                existingSessionUri: null,
+                onSessionUpdated: null,
+                appProperties: null,
+                progress: null,
+                expectedGeneration: "42"));
+
+        Assert.Single(captured);
+        Assert.Contains("ifGenerationMatch=42", captured[0].Uri, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UploadMediaAsync_StreamsSeekableContentAndVerifiesMd5Mismatch()
+    {
+        var captured = new List<CapturedRequest>();
+        byte[] payload = Encoding.UTF8.GetBytes("streamed-media-payload");
+        string wrongMd5 = Md5Base64(Encoding.UTF8.GetBytes("different-payload"));
+
+        var handler = new FakeHandler(req =>
+        {
+            Assert.Equal("POST", req.Method);
+            Assert.Contains("uploadType=media", req.Uri, StringComparison.Ordinal);
+            Assert.Equal(payload, req.Body);
+            return JsonResponse(ObjectJson("media.txt", payload.LongLength, "77", wrongMd5));
+        }, captured);
+        var provider = CreateProvider(handler);
+
+        await using var ms = new MemoryStream(payload);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            provider.UploadAsync("root", "media.txt", ms, payload.Length));
+
+        Assert.Single(captured);
+    }
+
+    [Fact]
+    public async Task UploadResumableAsync_RampsChunkSizesInExact256KiBMultiples()
+    {
+        const int quantum = 256 * 1024;
+        // 2 MiB + 123 bytes: expects ramp 256 KiB -> 512 KiB -> 1 MiB -> remaining 256 KiB + 123 B.
+        byte[] payload = new byte[(2 * 1024 * 1024) + 123];
+        new Random(99).NextBytes(payload);
+        string md5 = Md5Base64(payload);
+        var chunkSizes = new List<int>();
+        var captured = new List<CapturedRequest>();
+
+        var handler = new FakeHandler(req =>
+        {
+            if (req.Method == "POST")
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.OK);
+                resp.Headers.TryAddWithoutValidation("Location", "https://storage.googleapis.com/upload/session/ramp-1");
+                return resp;
+            }
+            if (req.Method == "PUT")
+            {
+                long start = ParseContentRangeStart(req.ContentRange!);
+                chunkSizes.Add(req.Body.Length);
+                long committedEnd = start + req.Body.Length;
+                if (committedEnd >= payload.LongLength)
+                    return JsonResponse(ObjectJson("ramp.bin", payload.LongLength, "500", md5));
+                return ResumeIncomplete($"bytes=0-{committedEnd - 1}");
+            }
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }, captured);
+
+        var provider = CreateProvider(handler);
+        await using var ms = new MemoryStream(payload);
+        var item = await provider.UploadResumableAsync("root", "ramp.bin", ms, payload.LongLength, null, null, null);
+
+        Assert.Equal("500", item.Generation);
+        Assert.True(chunkSizes.Count < 8, $"Expected adaptive ramp fewer than 8 chunks, got {chunkSizes.Count}: [{string.Join(", ", chunkSizes)}]");
+        Assert.Equal(quantum, chunkSizes[0]);
+        Assert.Equal(quantum * 2, chunkSizes[1]);
+        foreach (int size in chunkSizes[..^1])
+            Assert.Equal(0, size % quantum);
     }
 
     private sealed class InMemoryTokenStore : ITokenStore

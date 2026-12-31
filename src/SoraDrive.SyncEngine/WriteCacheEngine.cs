@@ -101,6 +101,7 @@ public sealed class WriteCacheEngine : IDisposable
     private readonly CrashSafeWriteAheadJournal<WriteJournalRecord> _journal;
     private readonly StorageMetricsCollector _metrics;
     private readonly CacheWriteMode _mode;
+    private readonly bool _writeThroughBypassCache;
 
     // Pending (dirty) block writes keyed by account:file:blockIndex.
     private readonly ConcurrentDictionary<string, PendingBlockWrite> _pendingWrites =
@@ -119,13 +120,15 @@ public sealed class WriteCacheEngine : IDisposable
         CrashSafeWriteAheadJournal<WriteJournalRecord> journal,
         StorageMetricsCollector metrics,
         CacheWriteMode mode = CacheWriteMode.WriteBack,
-        TimeSpan? flushInterval = null)
+        TimeSpan? flushInterval = null,
+        bool writeThroughBypassCache = false)
     {
         _resolveProvider = resolveProvider ?? throw new ArgumentNullException(nameof(resolveProvider));
         _cache = cache ?? throw new ArgumentNullException(nameof(cache));
         _journal = journal ?? throw new ArgumentNullException(nameof(journal));
         _metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         _mode = mode;
+        _writeThroughBypassCache = writeThroughBypassCache;
         _flushInterval = flushInterval ?? TimeSpan.FromMilliseconds(250);
 
         _flusherTask = Task.Run(() => FlusherLoopAsync(_flusherCts.Token));
@@ -173,18 +176,20 @@ public sealed class WriteCacheEngine : IDisposable
             TimestampUtc: DateTimeOffset.UtcNow,
             ExpectedGeneration: expectedGeneration);
 
-        // 1. Write to cache (local first).
-        await _cache.WriteRangeAsync(accountId, fileId, offset, data, ct).ConfigureAwait(false);
+        // 1. Write to cache (local first) unless unbuffered WriteThrough bypass is enabled.
+        if (!(_mode == CacheWriteMode.WriteThrough && _writeThroughBypassCache))
+            await _cache.WriteRangeAsync(accountId, fileId, offset, data, ct).ConfigureAwait(false);
 
         // 2. Journal the write intent (durably for WriteBack).
         long seq = _journal.Append(writeRecord, flushToDisk: _mode == CacheWriteMode.WriteBack);
 
         if (_mode == CacheWriteMode.WriteThrough)
         {
-            // Durably upload and await server acknowledgement BEFORE reporting CloudAcked.
+            // Durably upload directly from caller's ReadOnlyMemory<byte> without copying
+            // via data.ToArray() + MemoryStream; report CloudAcked only after server ack.
             try
             {
-                await UploadBlockAsyncCore(writeRecord.AccountId, writeRecord.FileId, writeRecord.RemotePath, data.ToArray(), writeRecord.ExpectedGeneration, ct)
+                await UploadBlockAsyncCore(writeRecord.AccountId, writeRecord.FileId, writeRecord.RemotePath, data, writeRecord.ExpectedGeneration, ct)
                     .ConfigureAwait(false);
 
                 var ackRecord = writeRecord with
@@ -596,12 +601,12 @@ public sealed class WriteCacheEngine : IDisposable
             }
             catch (HttpRequestException) when (attempt < maxAttempts)
             {
-                // Transient cloud failure: exponential backoff, retain dirty state.
-                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct).ConfigureAwait(false);
+                // Transient cloud failure: jittered exponential backoff, retain dirty state.
+                await Task.Delay(ComputeJitteredBackoff(attempt), ct).ConfigureAwait(false);
             }
             catch (InvalidOperationException) when (attempt < maxAttempts)
             {
-                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct).ConfigureAwait(false);
+                await Task.Delay(ComputeJitteredBackoff(attempt), ct).ConfigureAwait(false);
             }
         }
 
@@ -610,24 +615,94 @@ public sealed class WriteCacheEngine : IDisposable
             .ConfigureAwait(false);
     }
 
-    private async Task UploadBlockAsyncCore(string accountId, string fileId, string remotePath, byte[] data, string? expectedGeneration, CancellationToken ct)
+    private static TimeSpan ComputeJitteredBackoff(int attempt)
+    {
+        double baseMs = Math.Pow(2, attempt) * 1000.0;
+        double jitter = 0.75 + (Random.Shared.NextDouble() * 0.5);
+        return TimeSpan.FromMilliseconds(baseMs * jitter);
+    }
+
+    private async Task UploadBlockAsyncCore(string accountId, string fileId, string remotePath, ReadOnlyMemory<byte> data, string? expectedGeneration, CancellationToken ct)
     {
         var provider = _resolveProvider(accountId);
         if (provider is null)
             throw new InvalidOperationException($"No provider for account '{accountId}'.");
 
         string fileName = Path.GetFileName(remotePath);
-        using var ms = new MemoryStream(data);
+        using var stream = new ReadOnlyMemoryStream(data);
         if (provider is IGenerationAwareCloudProvider generationAware)
         {
             // Server-side generation precondition: throws CloudPreconditionFailedException
             // (HTTP 412) instead of overwriting a diverged remote object.
-            await generationAware.UpdateWithGenerationAsync(fileId, fileName, ms, data.Length, expectedGeneration, ct: ct).ConfigureAwait(false);
+            await generationAware.UpdateWithGenerationAsync(fileId, fileName, stream, data.Length, expectedGeneration, ct: ct).ConfigureAwait(false);
         }
         else
         {
-            await provider.UploadAsync("root", fileName, ms, data.Length, ct: ct).ConfigureAwait(false);
+            await provider.UploadAsync("root", fileName, stream, data.Length, ct: ct).ConfigureAwait(false);
         }
+    }
+
+    private sealed class ReadOnlyMemoryStream : Stream
+    {
+        private readonly ReadOnlyMemory<byte> _memory;
+        private int _position;
+
+        public ReadOnlyMemoryStream(ReadOnlyMemory<byte> memory) => _memory = memory;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => _memory.Length;
+        public override long Position
+        {
+            get => _position;
+            set
+            {
+                if (value < 0 || value > _memory.Length)
+                    throw new ArgumentOutOfRangeException(nameof(value));
+                _position = (int)value;
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int available = _memory.Length - _position;
+            int toCopy = Math.Min(available, count);
+            if (toCopy <= 0) return 0;
+            _memory.Span.Slice(_position, toCopy).CopyTo(buffer.AsSpan(offset, toCopy));
+            _position += toCopy;
+            return toCopy;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int available = _memory.Length - _position;
+            int toCopy = Math.Min(available, buffer.Length);
+            if (toCopy <= 0) return ValueTask.FromResult(0);
+            _memory.Span.Slice(_position, toCopy).CopyTo(buffer.Span);
+            _position += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => Task.FromResult(Read(buffer, offset, count));
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            long target = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => _position + offset,
+                SeekOrigin.End => _memory.Length + offset,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin))
+            };
+            Position = target;
+            return _position;
+        }
+
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private static string ComputeContentHash(ReadOnlySpan<byte> data)

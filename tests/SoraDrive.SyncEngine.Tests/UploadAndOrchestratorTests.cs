@@ -921,4 +921,99 @@ public class UploadAndOrchestratorTests : IDisposable
             };
         }
     }
+
+    [Fact]
+    public async Task UploadQueueManager_ForwardsExpectedGeneration_AndPreservesLocalFileOn412Conflict()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string srcFile = Path.Combine(_tempDir, "conflict.txt");
+        await File.WriteAllBytesAsync(srcFile, System.Text.Encoding.UTF8.GetBytes("local-edit"));
+
+        var provider = new GenerationConflictProvider();
+        var queue = new UploadQueueManager(new SeekableAesGcmCrypto());
+        var tcs = new TaskCompletionSource<UploadTaskItem>(TaskCreationOptions.RunContinuationsAsynchronously);
+        queue.TaskUpdated += t =>
+        {
+            if (t.State is UploadState.Completed or UploadState.Failed)
+                tcs.TrySetResult(t);
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var worker = queue.RunAsync(_ => provider, () => null, cts.Token);
+
+        var enqueued = queue.Enqueue(
+            srcFile,
+            "acc1",
+            "root",
+            encrypt: false,
+            existingRemoteFileId: "my-bucket/conflict.txt",
+            deleteSourceOnSuccess: true,
+            expectedGeneration: "42");
+
+        var finished = await tcs.Task.WaitAsync(cts.Token);
+        cts.Cancel();
+        try { await worker; } catch (OperationCanceledException) { }
+
+        Assert.Equal("42", enqueued.ExpectedGeneration);
+        Assert.Equal("42", provider.CapturedExpectedGeneration);
+        Assert.Equal(1, provider.UploadAttempts);
+        Assert.Equal(UploadState.Failed, finished.State);
+        Assert.StartsWith("Conflict:", finished.ErrorMessage, StringComparison.Ordinal);
+        Assert.True(File.Exists(srcFile), "Local dirty file must never be deleted on HTTP 412 conflict.");
+    }
+
+    private sealed class GenerationConflictProvider : IResumableCloudProvider
+    {
+        public string? CapturedExpectedGeneration { get; private set; }
+        public int UploadAttempts { get; private set; }
+
+        public string ProviderId => "gcs";
+        public string AccountId => "acc1";
+        public string DisplayName => "Mock GCS";
+        public Task<bool> AuthenticateAsync(CancellationToken ct = default) => Task.FromResult(true);
+        public Task<bool> IsAuthenticatedAsync(CancellationToken ct = default) => Task.FromResult(true);
+        public Task RevokeAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task<CloudItem> GetRootAsync(CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<CloudItem>> ListFolderAsync(string folderId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<CloudItem>>([]);
+        public Task<CloudItem?> GetMetadataAsync(string fileId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<byte[]> ReadRangeAsync(string fileId, long offset, int length, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<CloudItem> UploadAsync(string parentFolderId, string fileName, Stream content, long totalLength, IReadOnlyDictionary<string, string>? appProperties = null, IProgress<long>? progress = null, CancellationToken ct = default)
+            => throw new NotImplementedException();
+        public Task<CloudItem> CreateFolderAsync(string parentFolderId, string folderName, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task DeleteAsync(string fileId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<CloudItem> MoveOrRenameAsync(string id, string? newParentId, string? newName, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<string?> CreateShareLinkAsync(string id, CancellationToken ct = default) => throw new NotImplementedException();
+
+        public Task<CloudItem> UploadResumableAsync(
+            string parentFolderId,
+            string fileName,
+            Stream content,
+            long totalLength,
+            string? existingRemoteFileId,
+            string? existingSessionUri,
+            Action<ResumableUploadState>? onSessionUpdated,
+            IReadOnlyDictionary<string, string>? appProperties = null,
+            IProgress<long>? progress = null,
+            CancellationToken ct = default)
+            => throw new InvalidOperationException("Expected the 11-parameter expectedGeneration overload to be called.");
+
+        public Task<CloudItem> UploadResumableAsync(
+            string parentFolderId,
+            string fileName,
+            Stream content,
+            long totalLength,
+            string? existingRemoteFileId,
+            string? existingSessionUri,
+            Action<ResumableUploadState>? onSessionUpdated,
+            IReadOnlyDictionary<string, string>? appProperties,
+            IProgress<long>? progress,
+            string? expectedGeneration,
+            CancellationToken ct = default)
+        {
+            UploadAttempts++;
+            CapturedExpectedGeneration = expectedGeneration;
+            throw new CloudPreconditionFailedException("my-bucket/conflict.txt", expectedGeneration);
+        }
+    }
 }

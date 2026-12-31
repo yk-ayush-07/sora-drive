@@ -75,6 +75,31 @@ public class WriteCacheEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task WriteThrough_BypassCache_UploadsDirectlyWithoutWritingToLocalCache()
+    {
+        string journalPath = Path.Combine(_tempDir, $"journal-bypass-{Guid.NewGuid():N}.wal");
+        var journal = new CrashSafeWriteAheadJournal<WriteJournalRecord>(
+            journalPath, DeserializeRecord, SerializeRecord);
+        using var engine = new WriteCacheEngine(
+            _ => _provider,
+            _cache,
+            journal,
+            _metrics,
+            CacheWriteMode.WriteThrough,
+            flushInterval: TimeSpan.FromHours(1),
+            writeThroughBypassCache: true);
+
+        byte[] data = RandomNumberGenerator.GetBytes(8192);
+        var state = await engine.WriteAsync(
+            "acc1", "bypass-file", "/remote/bypass.bin", 0, data, blockIndex: 0);
+
+        Assert.Equal(WriteSyncState.CloudAcked, state);
+        Assert.Single(_provider.UploadCalls);
+        Assert.Equal(data, _provider.UploadCalls[0].Data);
+        Assert.Null(await _cache.TryReadRangeAsync("acc1", "bypass-file", 0, data.Length));
+    }
+
+    [Fact]
     public async Task WriteThrough_Failure_ReturnsFailed_NotCloudAcked()
     {
         _provider.FailUploads = true;

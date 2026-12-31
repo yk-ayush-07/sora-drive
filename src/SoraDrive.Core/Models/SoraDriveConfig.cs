@@ -59,6 +59,8 @@ public sealed record SoraDriveConfig
     public long ChunkSizeTierMediumBytes { get; init; } = 512 * 1024;         // 512 KiB
     public long ChunkSizeTierLargeBytes { get; init; } = 4L * 1024 * 1024;    // 4 MiB
     public long MinFreeDiskSpaceBytes { get; init; } = 2L * 1024 * 1024 * 1024; // 2 GiB safety floor
+    public int GcsResumableMaxChunkBytes { get; init; } = 8 * 1024 * 1024;      // 8 MiB (must be a multiple of 256 KiB)
+    public int DeltaPollIntervalSeconds { get; init; } = 45;                    // Idle delta poll ceiling (seconds)
 
     // --- Rust engine migration (Phase 4, opt-in, backward-compatible) ---
 
@@ -106,6 +108,7 @@ public sealed record UploadTaskItem
     public required string TargetParentFolderId { get; init; }
     public string? TargetMountRelativeDir { get; init; }
     public string? ExistingRemoteFileId { get; init; }
+    public string? ExpectedGeneration { get; set; }
     public required string FileName { get; init; }
     public bool Encrypt { get; init; }
     public bool DeleteSourceOnSuccess { get; init; }
@@ -115,6 +118,7 @@ public sealed record UploadTaskItem
     public string? ResumableSessionUri { get; set; }
     public string? ResumableFileSaltBase64 { get; set; }
     public string? SourceFingerprintSha256 { get; set; }
+    public DateTimeOffset? SourceLastWriteUtc { get; set; }
     public UploadState State { get; set; } = UploadState.Queued;
     public SyncPriority SyncPriority { get; init; } = SyncPriority.Normal;
     public string? ErrorMessage { get; set; }

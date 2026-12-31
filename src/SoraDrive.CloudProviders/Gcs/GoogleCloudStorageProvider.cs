@@ -27,7 +27,8 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
     public const string DefaultApiBaseUrl = "https://storage.googleapis.com/storage/v1";
     public const string DefaultUploadBaseUrl = "https://storage.googleapis.com/upload/storage/v1";
 
-    private const int ResumableChunkBytes = 256 * 1024; // GCS requires multiples of 256 KiB (except final chunk).
+    public const int GcsChunkQuantumBytes = 256 * 1024; // GCS requires exact multiples of 256 KiB (except final chunk).
+    public const int DefaultMaxResumableChunkBytes = 8 * 1024 * 1024;
 
     private readonly string _bucket;
     private readonly string _prefix; // "" or "a/b/" (trailing slash)
@@ -37,6 +38,7 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
     private readonly string _apiBaseUrl;
     private readonly string _uploadBaseUrl;
     private readonly string? _explicitAccessToken;
+    private readonly int _maxResumableChunkBytes;
 
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private string? _cachedOAuthToken;
@@ -58,11 +60,15 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         HttpClient? httpClient = null,
         string? apiBaseUrl = null,
         string? uploadBaseUrl = null,
-        string? accessToken = null)
+        string? accessToken = null,
+        int maxResumableChunkBytes = DefaultMaxResumableChunkBytes)
     {
         AccountId = accountId ?? throw new ArgumentNullException(nameof(accountId));
         DisplayName = displayName ?? string.Empty;
         _bucket = (bucket ?? string.Empty).Trim();
+        _maxResumableChunkBytes = maxResumableChunkBytes >= GcsChunkQuantumBytes
+            ? (maxResumableChunkBytes / GcsChunkQuantumBytes) * GcsChunkQuantumBytes
+            : GcsChunkQuantumBytes;
         if (_bucket.Length == 0)
             throw new ArgumentException("GCS bucket name is required.", nameof(bucket));
 
@@ -515,22 +521,53 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         IProgress<long>? progress,
         CancellationToken ct)
     {
-        byte[] bytes = await ReadAllBytesAsync(content, ct).ConfigureAwait(false);
-        string md5Base64 = Convert.ToBase64String(MD5.HashData(bytes));
+        // Non-seekable streams cannot be replayed on auth refresh; route through
+        // resumable upload rather than buffering the entire payload in memory.
+        if (!content.CanSeek)
+        {
+            return await UploadResumableCoreAsync(
+                parentFolderId,
+                objectName,
+                content,
+                totalLength,
+                existingRemoteFileId: null,
+                existingSessionUri: null,
+                onSessionUpdated: null,
+                appProperties: null,
+                progress,
+                ifGenerationMatch,
+                ct).ConfigureAwait(false);
+        }
 
         string url = $"{UploadBase()}/b/{EscapeBucket()}/o?uploadType=media&name={Uri.EscapeDataString(objectName)}";
         if (!string.IsNullOrEmpty(ifGenerationMatch))
             url += $"&ifGenerationMatch={Uri.EscapeDataString(ifGenerationMatch)}";
 
+        Md5HashingReadStream? attemptHash = null;
         using var resp = await SendAuthorizedAsync(() =>
         {
+            attemptHash?.Dispose();
+            content.Position = 0;
+            attemptHash = new Md5HashingReadStream(content, progress);
             var req = new HttpRequestMessage(HttpMethod.Post, url);
-            var body = new ByteArrayContent(bytes);
+            var body = new StreamContent(attemptHash);
             body.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-            body.Headers.ContentMD5 = Convert.FromBase64String(md5Base64);
+            body.Headers.ContentLength = totalLength;
             req.Content = body;
             return req;
         }, ct).ConfigureAwait(false);
+
+        string md5Base64;
+        try
+        {
+            md5Base64 = attemptHash is not null
+                ? attemptHash.GetHashBase64()
+                : Convert.ToBase64String(MD5.HashData([]));
+        }
+        finally
+        {
+            attemptHash?.Dispose();
+        }
 
         EnsureSuccess(resp, objectName, ifGenerationMatch);
 
@@ -538,7 +575,7 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         var item = ParseObject(doc.RootElement, string.IsNullOrEmpty(parentFolderId) ? "root" : parentFolderId);
         string? contentMd5Header = resp.Content.Headers.TryGetValues("Content-MD5", out var vals) ? vals.FirstOrDefault() : null;
         VerifyMd5(md5Base64, item.Md5HashBase64, contentMd5Header);
-        progress?.Report(bytes.LongLength);
+        progress?.Report(totalLength);
         return item;
     }
 
@@ -546,7 +583,7 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
     // Resumable upload (GCS JSON API, 308 status query + resume)
     // ------------------------------------------------------------------
 
-    public async Task<CloudItem> UploadResumableAsync(
+    public Task<CloudItem> UploadResumableAsync(
         string parentFolderId,
         string fileName,
         Stream content,
@@ -557,11 +594,63 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         IReadOnlyDictionary<string, string>? appProperties = null,
         IProgress<long>? progress = null,
         CancellationToken ct = default)
+        => UploadResumableAsync(
+            parentFolderId,
+            fileName,
+            content,
+            totalLength,
+            existingRemoteFileId,
+            existingSessionUri,
+            onSessionUpdated,
+            appProperties,
+            progress,
+            expectedGeneration: null,
+            ct);
+
+    public Task<CloudItem> UploadResumableAsync(
+        string parentFolderId,
+        string fileName,
+        Stream content,
+        long totalLength,
+        string? existingRemoteFileId,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
+        IReadOnlyDictionary<string, string>? appProperties,
+        IProgress<long>? progress,
+        string? expectedGeneration,
+        CancellationToken ct = default)
     {
         string objectName = existingRemoteFileId is not null
             ? ObjectNameFromFileId(existingRemoteFileId)
             : CombineObjectName(parentFolderId, fileName);
-        string? ifGenerationMatch = existingRemoteFileId is null ? "0" : null;
+        string? ifGenerationMatch = existingRemoteFileId is null ? "0" : expectedGeneration;
+        return UploadResumableCoreAsync(
+            parentFolderId,
+            objectName,
+            content,
+            totalLength,
+            existingRemoteFileId,
+            existingSessionUri,
+            onSessionUpdated,
+            appProperties,
+            progress,
+            ifGenerationMatch,
+            ct);
+    }
+
+    private async Task<CloudItem> UploadResumableCoreAsync(
+        string parentFolderId,
+        string objectName,
+        Stream content,
+        long totalLength,
+        string? existingRemoteFileId,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
+        IReadOnlyDictionary<string, string>? appProperties,
+        IProgress<long>? progress,
+        string? ifGenerationMatch,
+        CancellationToken ct)
+    {
 
         string sessionUri;
         long offset = 0;
@@ -614,66 +703,93 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         }
 
         int consecutiveNoProgress = 0;
+        int currentChunkBytes = GcsChunkQuantumBytes;
         while (offset < totalLength)
         {
             ct.ThrowIfCancellationRequested();
             long before = offset;
-            int chunkLength = (int)Math.Min(ResumableChunkBytes, totalLength - offset);
-            byte[] chunk = await ReadChunkAtAsync(content, offset, chunkLength, ct).ConfigureAwait(false);
-            if (chunk.Length == 0)
-                throw new InvalidOperationException("Content stream ended before the declared total length was uploaded.");
-            TrackChunk(offset, chunk);
-
-            string contentRange = $"bytes {offset}-{offset + chunk.Length - 1}/{totalLength}";
-            HttpResponseMessage resp;
+            long remaining = totalLength - offset;
+            int chunkLength = (int)Math.Min(currentChunkBytes, remaining);
+            byte[] pooled = System.Buffers.ArrayPool<byte>.Shared.Rent(chunkLength);
             try
             {
-                resp = await SendChunkAsync(sessionUri, chunk, contentRange, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is HttpRequestException or IOException)
-            {
-                // Interrupted transfer: ask the server how much it committed, then resume there.
-                var resumed = await QueryResumableStatusAsync(sessionUri, totalLength, objectName, ifGenerationMatch, ct).ConfigureAwait(false);
-                if (resumed.Completed)
+                int readBytes = await ReadChunkIntoAsync(content, offset, pooled, chunkLength, ct).ConfigureAwait(false);
+                if (readBytes == 0)
+                    throw new InvalidOperationException("Content stream ended before the declared total length was uploaded.");
+                byte[] chunk = pooled.AsSpan(0, readBytes).ToArray();
+                TrackChunk(offset, chunk);
+
+                string contentRange = $"bytes {offset}-{offset + readBytes - 1}/{totalLength}";
+                HttpResponseMessage resp;
+                try
                 {
-                    await VerifyResumableMd5Async(content, totalLength, md5, hashValid, resumed.Item!, null, ct).ConfigureAwait(false);
-                    progress?.Report(totalLength);
-                    return resumed.Item!;
+                    resp = await SendChunkAsync(sessionUri, chunk, contentRange, ct).ConfigureAwait(false);
                 }
-                offset = resumed.CommittedBytes;
-                continue;
-            }
-
-            using (resp)
-            {
-                if (resp.StatusCode == HttpStatusCode.PreconditionFailed)
-                    throw new CloudPreconditionFailedException(objectName, ifGenerationMatch);
-
-                if (resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
+                catch (Exception ex) when (ex is HttpRequestException or IOException)
                 {
-                    using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-                    var item = ParseObject(doc.RootElement, string.IsNullOrEmpty(parentFolderId) ? "root" : parentFolderId);
-                    string? contentMd5Header = resp.Content.Headers.TryGetValues("Content-MD5", out var vals) ? vals.FirstOrDefault() : null;
-                    await VerifyResumableMd5Async(content, totalLength, md5, hashValid, item, contentMd5Header, ct).ConfigureAwait(false);
-                    progress?.Report(totalLength);
-                    return item;
+                    // Step down one tier on transient network failure to preserve fast recovery.
+                    currentChunkBytes = Math.Max(GcsChunkQuantumBytes, currentChunkBytes / 2);
+                    // Interrupted transfer: ask the server how much it committed, then resume there.
+                    var resumed = await QueryResumableStatusAsync(sessionUri, totalLength, objectName, ifGenerationMatch, ct).ConfigureAwait(false);
+                    if (resumed.Completed)
+                    {
+                        await VerifyResumableMd5Async(content, totalLength, md5, hashValid, resumed.Item!, null, ct).ConfigureAwait(false);
+                        progress?.Report(totalLength);
+                        return resumed.Item!;
+                    }
+                    offset = resumed.CommittedBytes;
+                    continue;
                 }
 
-                if ((int)resp.StatusCode == 308)
+                using (resp)
                 {
-                    long? committed = ParseCommittedFromRangeHeader(resp);
-                    if (committed is null || committed.Value == offset + chunk.Length)
+                    if (resp.StatusCode == HttpStatusCode.PreconditionFailed)
+                        throw new CloudPreconditionFailedException(objectName, ifGenerationMatch);
+
+                    if (resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
                     {
-                        // No Range header: assume the whole chunk was accepted.
-                        offset = committed ?? (offset + chunk.Length);
+                        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                        var item = ParseObject(doc.RootElement, string.IsNullOrEmpty(parentFolderId) ? "root" : parentFolderId);
+                        string? contentMd5Header = resp.Content.Headers.TryGetValues("Content-MD5", out var vals) ? vals.FirstOrDefault() : null;
+                        await VerifyResumableMd5Async(content, totalLength, md5, hashValid, item, contentMd5Header, ct).ConfigureAwait(false);
+                        progress?.Report(totalLength);
+                        return item;
                     }
-                    else if (committed.Value > offset + chunk.Length)
+
+                    if ((int)resp.StatusCode == 308)
                     {
-                        offset = committed.Value;
+                        long? committed = ParseCommittedFromRangeHeader(resp);
+                        if (committed is null || committed.Value == offset + readBytes)
+                        {
+                            // No Range header: assume the whole chunk was accepted.
+                            offset = committed ?? (offset + readBytes);
+                            // Adaptive ramp: double chunk size (exact 256 KiB multiple) up to configured cap.
+                            currentChunkBytes = Math.Min(_maxResumableChunkBytes, currentChunkBytes * 2);
+                            currentChunkBytes = (currentChunkBytes / GcsChunkQuantumBytes) * GcsChunkQuantumBytes;
+                        }
+                        else if (committed.Value > offset + readBytes)
+                        {
+                            offset = committed.Value;
+                            currentChunkBytes = Math.Min(_maxResumableChunkBytes, currentChunkBytes * 2);
+                            currentChunkBytes = (currentChunkBytes / GcsChunkQuantumBytes) * GcsChunkQuantumBytes;
+                        }
+                        else
+                        {
+                            currentChunkBytes = Math.Max(GcsChunkQuantumBytes, currentChunkBytes / 2);
+                            // Server committed less than we sent: authoritative status query, then resume.
+                            var resumed = await QueryResumableStatusAsync(sessionUri, totalLength, objectName, ifGenerationMatch, ct).ConfigureAwait(false);
+                            if (resumed.Completed)
+                            {
+                                await VerifyResumableMd5Async(content, totalLength, md5, hashValid, resumed.Item!, null, ct).ConfigureAwait(false);
+                                progress?.Report(totalLength);
+                                return resumed.Item!;
+                            }
+                            offset = resumed.CommittedBytes;
+                        }
                     }
-                    else
+                    else if (HttpRetryHelper.IsTransientStatus(resp.StatusCode) && consecutiveNoProgress < 10)
                     {
-                        // Server committed less than we sent: authoritative status query, then resume.
+                        currentChunkBytes = Math.Max(GcsChunkQuantumBytes, currentChunkBytes / 2);
                         var resumed = await QueryResumableStatusAsync(sessionUri, totalLength, objectName, ifGenerationMatch, ct).ConfigureAwait(false);
                         if (resumed.Completed)
                         {
@@ -683,32 +799,25 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
                         }
                         offset = resumed.CommittedBytes;
                     }
-                }
-                else if (HttpRetryHelper.IsTransientStatus(resp.StatusCode) && consecutiveNoProgress < 10)
-                {
-                    var resumed = await QueryResumableStatusAsync(sessionUri, totalLength, objectName, ifGenerationMatch, ct).ConfigureAwait(false);
-                    if (resumed.Completed)
+                    else
                     {
-                        await VerifyResumableMd5Async(content, totalLength, md5, hashValid, resumed.Item!, null, ct).ConfigureAwait(false);
-                        progress?.Report(totalLength);
-                        return resumed.Item!;
+                        EnsureSuccess(resp, objectName, ifGenerationMatch);
                     }
-                    offset = resumed.CommittedBytes;
+                }
+
+                if (offset <= before)
+                {
+                    if (++consecutiveNoProgress > 10)
+                        throw new InvalidOperationException("GCS resumable upload made no progress after repeated 308 status queries.");
                 }
                 else
                 {
-                    EnsureSuccess(resp, objectName, ifGenerationMatch);
+                    consecutiveNoProgress = 0;
                 }
             }
-
-            if (offset <= before)
+            finally
             {
-                if (++consecutiveNoProgress > 10)
-                    throw new InvalidOperationException("GCS resumable upload made no progress after repeated 308 status queries.");
-            }
-            else
-            {
-                consecutiveNoProgress = 0;
+                System.Buffers.ArrayPool<byte>.Shared.Return(pooled);
             }
             progress?.Report(offset);
         }
@@ -1023,16 +1132,90 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
             throw new InvalidDataException("Object integrity check failed: MD5 mismatch between local content and server-reported hash.");
     }
 
-    private static async Task<byte[]> ReadAllBytesAsync(Stream content, CancellationToken ct)
+    private sealed class Md5HashingReadStream : Stream
     {
-        using var ms = new MemoryStream();
-        await content.CopyToAsync(ms, ct).ConfigureAwait(false);
-        return ms.ToArray();
+        private readonly Stream _inner;
+        private readonly IProgress<long>? _progress;
+        private readonly IncrementalHash _md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+        private string? _finalHashBase64;
+        private long _bytesRead;
+        private bool _disposed;
+
+        public Md5HashingReadStream(Stream inner, IProgress<long>? progress)
+        {
+            _inner = inner;
+            _progress = progress;
+        }
+
+        public string GetHashBase64()
+            => _finalHashBase64 ??= Convert.ToBase64String(_md5.GetHashAndReset());
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = _inner.Read(buffer, offset, count);
+            if (n > 0)
+            {
+                _md5.AppendData(buffer, offset, n);
+                _bytesRead += n;
+                _progress?.Report(_bytesRead);
+            }
+            return n;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int n = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (n > 0)
+            {
+                _md5.AppendData(buffer.Span[..n]);
+                _bytesRead += n;
+                _progress?.Report(_bytesRead);
+            }
+            return n;
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            int n = await _inner.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
+            if (n > 0)
+            {
+                _md5.AppendData(buffer, offset, n);
+                _bytesRead += n;
+                _progress?.Report(_bytesRead);
+            }
+            return n;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed && disposing)
+            {
+                _disposed = true;
+                _finalHashBase64 ??= Convert.ToBase64String(_md5.GetHashAndReset());
+                _md5.Dispose();
+                // Do not dispose _inner; caller owns the source stream for retries.
+            }
+            base.Dispose(disposing);
+        }
     }
 
-    private static async Task<byte[]> ReadChunkAtAsync(Stream content, long offset, int length, CancellationToken ct)
+    private static async Task<int> ReadChunkIntoAsync(Stream content, long offset, byte[] buffer, int length, CancellationToken ct)
     {
-        byte[] buffer = new byte[length];
         int readTotal = 0;
         if (content.CanSeek)
             content.Position = offset;
@@ -1044,6 +1227,6 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
                 break;
             readTotal += read;
         }
-        return readTotal == buffer.Length ? buffer : buffer[..readTotal];
+        return readTotal;
     }
 }

@@ -365,6 +365,10 @@ public sealed class SoraSyncOrchestrator : IDisposable
             while (_recentFiles.Count > 10) _recentFiles.TryDequeue(out _);
             StatusChanged?.Invoke();
         };
+        syncProvider.FileCloseCompleted += (path, identity) =>
+        {
+            QueueImmediatePlaceholderCloseSync(account.AccountId, mountPath, path, identity);
+        };
         syncProvider.HydrationTrace += (proc, path, offset, length) =>
         {
             LogActivity($"Streamed {Path.GetFileName(path)} ({length:N0} B @ {offset:N0}) via {proc}");
@@ -463,14 +467,33 @@ public sealed class SoraSyncOrchestrator : IDisposable
     }
 
     private readonly ConcurrentDictionary<string, int> _deltaFailureCount = new();
+    private readonly SemaphoreSlim _deltaWakeSignal = new(0, 1);
+
+    /// <summary>
+    /// Push wake-up seam for immediate remote-to-local delta convergence.
+    /// Phase 02+ push listeners (GCS Pub/Sub, Drive webhooks, S3 SQS) call this
+    /// instead of waiting for the idle <c>DeltaPollIntervalSeconds</c> ceiling.
+    /// </summary>
+    public void RequestImmediateDeltaSync()
+    {
+        if (_deltaWakeSignal.CurrentCount == 0)
+        {
+            try { _deltaWakeSignal.Release(); }
+            catch (SemaphoreFullException) { }
+        }
+    }
 
     private async Task DeltaSyncLoopAsync(CancellationToken ct)
     {
+        var idleMax = TimeSpan.FromSeconds(Math.Max(5, CurrentConfig.DeltaPollIntervalSeconds));
+        var nextDelay = idleMax;
+
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(45), ct);
+                await _deltaWakeSignal.WaitAsync(nextDelay, ct);
+                bool anyChangesThisCycle = false;
 
                 // Automatic pause in Offline / Gaming mode: skip delta polling while
                 // background sync is paused or the connection is offline.
@@ -566,11 +589,18 @@ public sealed class SoraSyncOrchestrator : IDisposable
 
                 if (configDirty)
                 {
+                    anyChangesThisCycle = true;
                     await _configStore.SaveAsync(CurrentConfig, ct);
                     await _metadataIndex.SaveAsync(ct);
                     RecalculateLocalStats();
                     StatusChanged?.Invoke();
                 }
+
+                // Adaptive delta polling: shorten temporarily after remote activity,
+                // backing off smoothly to the idle DeltaPollIntervalSeconds ceiling.
+                nextDelay = anyChangesThisCycle
+                    ? TimeSpan.FromSeconds(5)
+                    : TimeSpan.FromSeconds(Math.Min(idleMax.TotalSeconds, Math.Max(5, nextDelay.TotalSeconds * 2)));
             }
             catch (OperationCanceledException)
             {
@@ -1024,6 +1054,55 @@ public sealed class SoraSyncOrchestrator : IDisposable
                 // Best-effort offline reconciliation scan
             }
         }
+    }
+
+    internal void QueueImmediatePlaceholderCloseSync(string accountId, string mountPath, string fullPath, FileIdentity identity)
+    {
+        string ext = Path.GetExtension(fullPath);
+        if (Array.Exists(IgnoredTempExtensions, t => ext.Equals(t, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        if (!_pendingDrops.TryAdd(fullPath, 0))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (!File.Exists(fullPath))
+                    return;
+
+                var attrs = File.GetAttributes(fullPath);
+                if ((attrs & FileAttributes.Directory) != 0 || (attrs & FileAttributes.Offline) != 0)
+                    return;
+
+                // Re-entrancy guard: ignore closes triggered by UpdatePlaceholderAndDehydrate
+                // after an upload completes and marks the placeholder IN_SYNC.
+                if (_placeholderManager.IsPlaceholderInSync(fullPath))
+                    return;
+
+                string? dir = Path.GetDirectoryName(fullPath);
+                string parentFolderId = string.IsNullOrEmpty(dir)
+                    ? "root"
+                    : await EnsureRemoteFolderChainAsync(accountId, mountPath, dir, CancellationToken.None);
+
+                // Zero debounce, no WaitForFileReadyAsync: cldflt.sys guarantees writer handle is closed.
+                EnqueueUpload(
+                    fullPath,
+                    accountId,
+                    parentFolderId,
+                    existingRemoteFileId: identity.FileId,
+                    expectedGeneration: identity.Generation);
+            }
+            catch
+            {
+                // Ignore transient filesystem errors
+            }
+            finally
+            {
+                _pendingDrops.TryRemove(fullPath, out byte _);
+            }
+        });
     }
 
     private void QueueLocalEditSync(string accountId, string mountPath, string fullPath)
@@ -2161,7 +2240,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
         bool? encrypt = null,
         string? existingRemoteFileId = null,
         string? targetMountRelativeDir = null,
-        bool deleteSourceOnSuccess = false)
+        bool deleteSourceOnSuccess = false,
+        string? expectedGeneration = null)
     {
         if (_uploadQueue is null) return null;
         var acc = CurrentConfig.Accounts.FirstOrDefault(a => a.AccountId == accountId);
@@ -2173,7 +2253,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
             shouldEncrypt && IsVaultUnlocked,
             existingRemoteFileId,
             targetMountRelativeDir,
-            deleteSourceOnSuccess);
+            deleteSourceOnSuccess,
+            expectedGeneration: expectedGeneration);
     }
 
     public IReadOnlyCollection<UploadTaskItem> GetUploadTasks()

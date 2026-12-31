@@ -99,4 +99,33 @@ public interface IResumableCloudProvider : ICloudProvider
         IReadOnlyDictionary<string, string>? appProperties = null,
         IProgress<long>? progress = null,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Backward-compatible default interface method overload supporting object-generation
+    /// preconditions (<c>ifGenerationMatch</c> on GCS). Providers that do not track
+    /// generations inherit the default forwarding implementation with zero breaking changes.
+    /// </summary>
+    Task<CloudItem> UploadResumableAsync(
+        string parentFolderId,
+        string fileName,
+        Stream content,
+        long totalLength,
+        string? existingRemoteFileId,
+        string? existingSessionUri,
+        Action<ResumableUploadState>? onSessionUpdated,
+        IReadOnlyDictionary<string, string>? appProperties,
+        IProgress<long>? progress,
+        string? expectedGeneration,
+        CancellationToken ct = default)
+        => UploadResumableAsync(
+            parentFolderId,
+            fileName,
+            content,
+            totalLength,
+            existingRemoteFileId,
+            existingSessionUri,
+            onSessionUpdated,
+            appProperties,
+            progress,
+            ct);
 }

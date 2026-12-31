@@ -978,6 +978,10 @@ pub trait PlaceholderDataSource: Send + Sync {
     fn on_rename(&self, _identity: &FileIdentity, _target_path: &Path) -> Result<()> {
         Ok(())
     }
+
+    /// A placeholder writer handle was closed (`NOTIFY_FILE_CLOSE_COMPLETION`).
+    /// Implementations should ignore in-sync placeholders to avoid re-entrant loops.
+    fn on_file_close(&self, _identity: &FileIdentity, _local_path: &Path) {}
 }
 
 /// Builds a `CF_OPERATION_INFO` for `CfExecute` (GEMINI invariant:
@@ -1074,6 +1078,7 @@ struct ProviderInner {
     metrics: Option<Arc<MetricsCollector>>,
     rename_callback_count: AtomicI64,
     delete_callback_count: AtomicI64,
+    close_completion_callback_count: AtomicI64,
     last_rename_identity_len: AtomicI64,
     last_delete_identity_len: AtomicI64,
 }
@@ -1201,6 +1206,16 @@ impl CloudFilterProvider {
         0
     }
 
+    pub fn close_completion_callback_count(&self) -> i64 {
+        #[cfg(windows)]
+        if let Some(inner) = self.inner.lock().as_ref() {
+            return inner
+                .close_completion_callback_count
+                .load(Ordering::Relaxed);
+        }
+        0
+    }
+
     /// Connects to the sync root (`CfConnectSyncRoot`). Idempotent.
     pub fn connect(&self) -> Result<()> {
         #[cfg(windows)]
@@ -1257,7 +1272,8 @@ impl CloudFilterProvider {
         use windows::Win32::Storage::CloudFilters::{
             CfConnectSyncRoot, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
             CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
-            CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DELETE, CF_CALLBACK_TYPE_NOTIFY_RENAME,
+            CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DELETE,
+            CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION, CF_CALLBACK_TYPE_NOTIFY_RENAME,
             CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
         };
 
@@ -1276,12 +1292,13 @@ impl CloudFilterProvider {
             metrics: self.metrics.clone(),
             rename_callback_count: AtomicI64::new(0),
             delete_callback_count: AtomicI64::new(0),
+            close_completion_callback_count: AtomicI64::new(0),
             last_rename_identity_len: AtomicI64::new(-1),
             last_delete_identity_len: AtomicI64::new(-1),
         });
         let context = Arc::as_ptr(&inner) as *mut c_void;
 
-        let registrations: [CF_CALLBACK_REGISTRATION; 6] = [
+        let registrations: [CF_CALLBACK_REGISTRATION; 7] = [
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_FETCH_DATA,
                 Callback: Some(on_fetch_data),
@@ -1301,6 +1318,10 @@ impl CloudFilterProvider {
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NOTIFY_RENAME,
                 Callback: Some(on_notify_rename),
+            },
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
+                Callback: Some(on_notify_file_close_completion),
             },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NONE,
@@ -1619,6 +1640,50 @@ unsafe extern "system" fn on_notify_rename(
         .spawn(move || {
             let success = source.on_rename(&identity, &target_path).is_ok();
             execute_ack_snapshot(&snapshot, CF_OPERATION_TYPE_ACK_RENAME, success);
+        });
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_notify_file_close_completion(
+    info: *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_INFO,
+    params: *const windows::Win32::Storage::CloudFilters::CF_CALLBACK_PARAMETERS,
+) {
+    use windows::Win32::Storage::CloudFilters::CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED;
+
+    let inner = &*((*info).CallbackContext as *const ProviderInner);
+    inner
+        .close_completion_callback_count
+        .fetch_add(1, Ordering::Relaxed);
+
+    if (*info).FileIdentityLength == 0 {
+        return;
+    }
+
+    // Ignore close-after-delete; NOTIFY_DELETE owns remote deletion.
+    let flags = (*params).Anonymous.CloseCompletion.Flags;
+    if (flags & CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED).0 != 0 {
+        return;
+    }
+
+    let snapshot = snapshot_info(info);
+    let Some(identity) = FileIdentity::from_bytes(&snapshot.file_identity) else {
+        return;
+    };
+
+    let local_path = PathBuf::from(resolve_local_path(
+        &snapshot.volume_dos_name,
+        &snapshot.normalized_path,
+    ));
+    let source = inner.source.clone();
+    let placeholders = inner.placeholders.clone();
+    let _ = std::thread::Builder::new()
+        .name("sora-cf-notify-close".to_string())
+        .spawn(move || {
+            // Re-entrancy guard: skip placeholders already marked IN_SYNC.
+            if placeholders.is_placeholder_in_sync(&local_path) {
+                return;
+            }
+            source.on_file_close(&identity, &local_path);
         });
 }
 

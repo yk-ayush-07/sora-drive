@@ -48,17 +48,20 @@ public sealed class CloudFilterSyncProvider : IDisposable
     private CF_CONNECTION_KEY _connectionKey;
     private bool _connected;
 
-    // TEMP-DIAGNOSTIC (Phase 3 QA): callback observability for rename/delete.
+    // TEMP-DIAGNOSTIC (Phase 3 QA): callback observability for rename/delete/close.
     private int _renameCallbackCount;
     private int _deleteCallbackCount;
+    private int _closeCompletionCallbackCount;
     private int _lastRenameIdentityLength = -1;
     private int _lastDeleteIdentityLength = -1;
     public int RenameCallbackCount => Volatile.Read(ref _renameCallbackCount);
     public int DeleteCallbackCount => Volatile.Read(ref _deleteCallbackCount);
+    public int CloseCompletionCallbackCount => Volatile.Read(ref _closeCompletionCallbackCount);
     public int LastRenameIdentityLength => Volatile.Read(ref _lastRenameIdentityLength);
     public int LastDeleteIdentityLength => Volatile.Read(ref _lastDeleteIdentityLength);
 
     public event Action<string>? FileAccessed;
+    public event Action<string, FileIdentity>? FileCloseCompleted;
     public event Action<string>? ErrorOccurred;
     public event Action<string>? ReauthRequired;
     public event Action<int, long>? PlaceholdersPopulated;
@@ -123,8 +126,9 @@ public sealed class CloudFilterSyncProvider : IDisposable
         CF_CALLBACK fetchPlaceholdersCb = OnFetchPlaceholders;
         CF_CALLBACK notifyDeleteCb = OnNotifyDelete;
         CF_CALLBACK notifyRenameCb = OnNotifyRename;
+        CF_CALLBACK notifyCloseCb = OnNotifyFileCloseCompletion;
 
-        _pinnedDelegates.AddRange([fetchDataCb, cancelFetchCb, fetchPlaceholdersCb, notifyDeleteCb, notifyRenameCb]);
+        _pinnedDelegates.AddRange([fetchDataCb, cancelFetchCb, fetchPlaceholdersCb, notifyDeleteCb, notifyRenameCb, notifyCloseCb]);
 
         var table = new CF_CALLBACK_REGISTRATION[]
         {
@@ -133,6 +137,7 @@ public sealed class CloudFilterSyncProvider : IDisposable
             new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, Callback = fetchPlaceholdersCb },
             new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_DELETE, Callback = notifyDeleteCb },
             new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_RENAME, Callback = notifyRenameCb },
+            new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION, Callback = notifyCloseCb },
             new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NONE, Callback = null }
         };
 
@@ -505,6 +510,30 @@ public sealed class CloudFilterSyncProvider : IDisposable
             ErrorOccurred?.Invoke($"Remote rename/move failed: {ex.Message}");
             AckRename(infoCopy, success: false);
         }
+    }
+
+    private unsafe void OnNotifyFileCloseCompletion(CF_CALLBACK_INFO* callbackInfo, CF_CALLBACK_PARAMETERS* callbackParameters)
+    {
+        Interlocked.Increment(ref _closeCompletionCallbackCount);
+
+        if (callbackInfo->FileIdentityLength == 0)
+            return;
+
+        // Ignore close-after-delete; NOTIFY_DELETE owns remote deletion.
+        var flags = callbackParameters->Anonymous.CloseCompletion.Flags;
+        if ((flags & CF_CALLBACK_CLOSE_COMPLETION_FLAGS.CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED) != 0)
+            return;
+
+        byte[] idBytes = new byte[callbackInfo->FileIdentityLength];
+        Marshal.Copy((IntPtr)callbackInfo->FileIdentity, idBytes, 0, idBytes.Length);
+        var identity = FileIdentity.FromBytes(idBytes);
+        if (identity is null)
+            return;
+
+        string filePath = ResolveLocalPath(callbackInfo->VolumeDosName.ToString(), callbackInfo->NormalizedPath.ToString());
+
+        // Fire-and-forget notification callback: dispatch asynchronously so cldflt.sys is never blocked.
+        _ = Task.Run(() => FileCloseCompleted?.Invoke(filePath, identity));
     }
 
     private static unsafe CF_OPERATION_INFO CreateOperationInfo(in CF_CALLBACK_INFO info, CF_OPERATION_TYPE type)

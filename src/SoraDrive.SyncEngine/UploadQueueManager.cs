@@ -26,6 +26,7 @@ public sealed class UploadQueueManager
     private readonly Channel<UploadTaskItem> _channel = Channel.CreateUnbounded<UploadTaskItem>();
     private readonly ConcurrentDictionary<string, UploadTaskItem> _tasks = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _taskCts = new();
+    private readonly ConcurrentDictionary<string, (string? ExpectedGeneration, SyncPriority Priority)> _pendingReuploads = new();
     private readonly ConcurrentDictionary<string, CachedFolderNames> _folderNamesCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ISeekableCrypto _crypto;
     private readonly string? _persistenceFilePath;
@@ -42,6 +43,7 @@ public sealed class UploadQueueManager
     private int _backgroundSyncPaused;        // 0 = running, 1 = paused
     private int _offlineMode;                 // 0 = online, 1 = offline
     private readonly SemaphoreSlim _backgroundGate = new(1, 1); // serializes background workers
+    private readonly SemaphoreSlim _wakeSignal = new(0);        // wakes workers immediately on resume/exit-offline
 
     // WAL journal for sync durability: records every persisted state mutation.
     private readonly string? _walPath;
@@ -109,6 +111,7 @@ public sealed class UploadQueueManager
     {
         Interlocked.Exchange(ref _backgroundSyncPaused, 0);
         UpdateBackgroundStatus();
+        SignalWake();
     }
 
     /// <summary>Enter offline mode: pending ops are queued safely, not failed/discarded.</summary>
@@ -123,6 +126,18 @@ public sealed class UploadQueueManager
     {
         Interlocked.Exchange(ref _offlineMode, 0);
         UpdateBackgroundStatus();
+        SignalWake();
+    }
+
+    private void SignalWake()
+    {
+        // Release enough permits for waiting workers without unbounded growth.
+        int toRelease = _maxConcurrency;
+        for (int i = 0; i < toRelease; i++)
+        {
+            if (_wakeSignal.CurrentCount < _maxConcurrency)
+                _wakeSignal.Release();
+        }
     }
 
     private void UpdateBackgroundStatus()
@@ -179,7 +194,8 @@ public sealed class UploadQueueManager
         string? existingRemoteFileId = null,
         string? targetMountRelativeDir = null,
         bool deleteSourceOnSuccess = false,
-        SyncPriority priority = SyncPriority.Normal)
+        SyncPriority priority = SyncPriority.Normal,
+        string? expectedGeneration = null)
     {
         string normPath = Path.GetFullPath(localFilePath);
         foreach (var existing in _tasks.Values)
@@ -189,6 +205,10 @@ public sealed class UploadQueueManager
                 string.Equals(existing.TargetParentFolderId, targetParentFolderId, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(Path.GetFullPath(existing.LocalFilePath), normPath, StringComparison.OrdinalIgnoreCase))
             {
+                // If an upload is already in flight, schedule a follow-up upload on completion
+                // so a close/edit event arriving mid-upload is never silently dropped.
+                if (existing.State == UploadState.Uploading)
+                    _pendingReuploads[existing.TaskId] = (expectedGeneration ?? existing.ExpectedGeneration, priority);
                 return existing;
             }
         }
@@ -202,6 +222,7 @@ public sealed class UploadQueueManager
             TargetParentFolderId = targetParentFolderId,
             TargetMountRelativeDir = targetMountRelativeDir,
             ExistingRemoteFileId = existingRemoteFileId,
+            ExpectedGeneration = expectedGeneration,
             FileName = fi.Name,
             Encrypt = encrypt,
             DeleteSourceOnSuccess = deleteSourceOnSuccess,
@@ -296,7 +317,8 @@ public sealed class UploadQueueManager
                        (Volatile.Read(ref _offlineMode) == 1 ||
                         (item.SyncPriority == SyncPriority.Background && Volatile.Read(ref _backgroundSyncPaused) == 1)))
                 {
-                    try { await Task.Delay(50, serviceCt); } catch (OperationCanceledException) { break; }
+                    try { await _wakeSignal.WaitAsync(serviceCt).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
                 }
                 if (serviceCt.IsCancellationRequested) continue;
             }
@@ -357,6 +379,31 @@ public sealed class UploadQueueManager
                 item.State = UploadState.Completed;
                 TaskUpdated?.Invoke(item);
                 UploadCompleted?.Invoke(item, uploaded);
+                await PersistPendingAsync(CancellationToken.None);
+
+                if (_pendingReuploads.TryRemove(item.TaskId, out var followUp) &&
+                    !item.DeleteSourceOnSuccess &&
+                    File.Exists(item.LocalFilePath))
+                {
+                    Enqueue(
+                        item.LocalFilePath,
+                        item.AccountId,
+                        item.TargetParentFolderId,
+                        item.Encrypt,
+                        existingRemoteFileId: uploaded.Id ?? item.ExistingRemoteFileId,
+                        targetMountRelativeDir: item.TargetMountRelativeDir,
+                        deleteSourceOnSuccess: false,
+                        priority: followUp.Priority,
+                        expectedGeneration: uploaded.Generation ?? followUp.ExpectedGeneration);
+                }
+            }
+            catch (CloudPreconditionFailedException ex)
+            {
+                // Never overwrite or discard local dirty data on HTTP 412 conflict.
+                _pendingReuploads.TryRemove(item.TaskId, out _);
+                item.State = UploadState.Failed;
+                item.ErrorMessage = $"Conflict: {ex.Message}";
+                TaskUpdated?.Invoke(item);
                 await PersistPendingAsync(CancellationToken.None);
             }
             catch (OperationCanceledException) when (serviceCt.IsCancellationRequested && item.State != UploadState.Cancelled)
@@ -520,22 +567,46 @@ public sealed class UploadQueueManager
             TaskUpdated?.Invoke(item);
         });
 
-        long currentLength = new FileInfo(item.LocalFilePath).Length;
-        string currentSha256 = await ComputeFileSha256HexAsync(item.LocalFilePath, ct);
+        var fi = new FileInfo(item.LocalFilePath);
+        long currentLength = fi.Length;
+        DateTimeOffset currentLastWriteUtc = fi.LastWriteTimeUtc;
+        bool hasPriorSession = !string.IsNullOrEmpty(item.ResumableSessionUri);
+        Sha256HashingReadStream? inlineHashStream = null;
 
-        bool fingerprintMatches = !string.IsNullOrEmpty(item.SourceFingerprintSha256) &&
-                                  string.Equals(item.SourceFingerprintSha256, currentSha256, StringComparison.OrdinalIgnoreCase) &&
-                                  item.TotalBytes == currentLength;
-
-        if (!fingerprintMatches)
+        if (hasPriorSession)
         {
-            item.ResumableSessionUri = null;
-            item.ResumableFileSaltBase64 = null;
-            item.ResumableCommittedBytes = 0;
-            item.UploadedBytes = 0;
+            // Resumed upload safety: validate size + timestamp first, falling back to full
+            // SHA-256 verification when metadata differs or no prior hash is recorded.
+            bool metadataMatches = item.TotalBytes == currentLength &&
+                                   item.SourceLastWriteUtc.HasValue &&
+                                   item.SourceLastWriteUtc.Value == currentLastWriteUtc &&
+                                   !string.IsNullOrEmpty(item.SourceFingerprintSha256);
+            bool fingerprintMatches = metadataMatches;
+            if (!metadataMatches)
+            {
+                string currentSha256 = await ComputeFileSha256HexAsync(item.LocalFilePath, ct);
+                fingerprintMatches = !string.IsNullOrEmpty(item.SourceFingerprintSha256) &&
+                                     string.Equals(item.SourceFingerprintSha256, currentSha256, StringComparison.OrdinalIgnoreCase) &&
+                                     item.TotalBytes == currentLength;
+                if (!fingerprintMatches)
+                {
+                    item.ResumableSessionUri = null;
+                    item.ResumableFileSaltBase64 = null;
+                    item.ResumableCommittedBytes = 0;
+                    item.UploadedBytes = 0;
+                    item.TotalBytes = currentLength;
+                    item.SourceLastWriteUtc = currentLastWriteUtc;
+                    item.SourceFingerprintSha256 = currentSha256;
+                    await PersistPendingAsync(ct);
+                }
+            }
+        }
+        else
+        {
+            // Fresh upload: skip full-file pre-scan so byte 0 hits the network immediately.
+            // SHA-256 is computed inline as the outbound stream is read.
             item.TotalBytes = currentLength;
-            item.SourceFingerprintSha256 = currentSha256;
-            await PersistPendingAsync(ct);
+            item.SourceLastWriteUtc = currentLastWriteUtc;
         }
 
         void OnResumableSessionUpdated(ResumableUploadState state)
@@ -571,24 +642,58 @@ public sealed class UploadQueueManager
         if (!item.Encrypt)
         {
             await using var plainFs = new FileStream(item.LocalFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            if (provider is IResumableCloudProvider resumablePlain)
+            Stream outboundStream = plainFs;
+            if (!hasPriorSession)
             {
-                return await resumablePlain.UploadResumableAsync(
-                    item.TargetParentFolderId,
-                    targetFileName,
-                    plainFs,
-                    plainFs.Length,
-                    item.ExistingRemoteFileId,
-                    item.ResumableSessionUri,
-                    OnResumableSessionUpdated,
-                    null,
-                    progress,
-                    ct);
+                inlineHashStream = new Sha256HashingReadStream(plainFs);
+                outboundStream = inlineHashStream;
             }
 
-            return isUpdate
-                ? await provider.UpdateFileAsync(item.ExistingRemoteFileId!, targetFileName, plainFs, plainFs.Length, null, progress, ct)
-                : await provider.UploadAsync(item.TargetParentFolderId, targetFileName, plainFs, plainFs.Length, null, progress, ct);
+            try
+            {
+                CloudItem result;
+                if (provider is IResumableCloudProvider resumablePlain)
+                {
+                    result = await resumablePlain.UploadResumableAsync(
+                        item.TargetParentFolderId,
+                        targetFileName,
+                        outboundStream,
+                        plainFs.Length,
+                        item.ExistingRemoteFileId,
+                        item.ResumableSessionUri,
+                        OnResumableSessionUpdated,
+                        null,
+                        progress,
+                        item.ExpectedGeneration,
+                        ct);
+                }
+                else if (isUpdate && provider is IGenerationAwareCloudProvider genPlain && item.ExpectedGeneration is not null)
+                {
+                    result = await genPlain.UpdateWithGenerationAsync(item.ExistingRemoteFileId!, targetFileName, outboundStream, plainFs.Length, item.ExpectedGeneration, null, progress, ct);
+                }
+                else
+                {
+                    result = isUpdate
+                        ? await provider.UpdateFileAsync(item.ExistingRemoteFileId!, targetFileName, outboundStream, plainFs.Length, null, progress, ct)
+                        : await provider.UploadAsync(item.TargetParentFolderId, targetFileName, outboundStream, plainFs.Length, null, progress, ct);
+                }
+
+                if (inlineHashStream is not null && inlineHashStream.TryGetHexHash(out string? hexHash))
+                    item.SourceFingerprintSha256 = hexHash;
+                return result;
+            }
+            catch
+            {
+                // If interrupted after establishing a resumable session, persist the source
+                // SHA-256 lazily so restarts can still detect local tampering before resuming.
+                if (!string.IsNullOrEmpty(item.ResumableSessionUri) && string.IsNullOrEmpty(item.SourceFingerprintSha256) && File.Exists(item.LocalFilePath))
+                    item.SourceFingerprintSha256 = await ComputeFileSha256HexAsync(item.LocalFilePath, CancellationToken.None);
+                throw;
+            }
+            finally
+            {
+                inlineHashStream?.Dispose();
+            }
         }
 
         if (masterKey is null)
@@ -599,8 +704,14 @@ public sealed class UploadQueueManager
             : null;
 
         await using var src = new FileStream(item.LocalFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        Stream plaintextSrc = src;
+        if (!hasPriorSession)
+        {
+            inlineHashStream = new Sha256HashingReadStream(src);
+            plaintextSrc = inlineHashStream;
+        }
         long plaintextLength = src.Length;
-        await using var encStream = _crypto.CreateDeterministicEncryptingReadStream(src, masterKey, plaintextLength, existingSalt, out var header);
+        await using var encStream = _crypto.CreateDeterministicEncryptingReadStream(plaintextSrc, masterKey, plaintextLength, existingSalt, out var header);
         long encryptedLength = _crypto.ComputeEncryptedLength(plaintextLength);
 
         string saltBase64 = Convert.ToBase64String(header.FileSalt);
@@ -618,24 +729,143 @@ public sealed class UploadQueueManager
             ["sora_salt"] = saltBase64
         };
 
-        if (provider is IResumableCloudProvider resumableEnc)
+        try
         {
-            return await resumableEnc.UploadResumableAsync(
-                item.TargetParentFolderId,
-                encFileName,
-                encStream,
-                encryptedLength,
-                item.ExistingRemoteFileId,
-                item.ResumableSessionUri,
-                OnResumableSessionUpdated,
-                appProps,
-                progress,
-                ct);
+            CloudItem result;
+            if (provider is IResumableCloudProvider resumableEnc)
+            {
+                result = await resumableEnc.UploadResumableAsync(
+                    item.TargetParentFolderId,
+                    encFileName,
+                    encStream,
+                    encryptedLength,
+                    item.ExistingRemoteFileId,
+                    item.ResumableSessionUri,
+                    OnResumableSessionUpdated,
+                    appProps,
+                    progress,
+                    item.ExpectedGeneration,
+                    ct);
+            }
+            else if (isUpdate && provider is IGenerationAwareCloudProvider genEnc && item.ExpectedGeneration is not null)
+            {
+                result = await genEnc.UpdateWithGenerationAsync(item.ExistingRemoteFileId!, encFileName, encStream, encryptedLength, item.ExpectedGeneration, appProps, progress, ct);
+            }
+            else
+            {
+                result = isUpdate
+                    ? await provider.UpdateFileAsync(item.ExistingRemoteFileId!, encFileName, encStream, encryptedLength, appProps, progress, ct)
+                    : await provider.UploadAsync(item.TargetParentFolderId, encFileName, encStream, encryptedLength, appProps, progress, ct);
+            }
+
+            if (inlineHashStream is not null && inlineHashStream.TryGetHexHash(out string? encHexHash))
+                item.SourceFingerprintSha256 = encHexHash;
+            return result;
+        }
+        catch
+        {
+            if (!string.IsNullOrEmpty(item.ResumableSessionUri) && string.IsNullOrEmpty(item.SourceFingerprintSha256) && File.Exists(item.LocalFilePath))
+                item.SourceFingerprintSha256 = await ComputeFileSha256HexAsync(item.LocalFilePath, CancellationToken.None);
+            throw;
+        }
+        finally
+        {
+            inlineHashStream?.Dispose();
+        }
+    }
+
+    private sealed class Sha256HashingReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly IncrementalHash _sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private long _hashedUpTo;
+        private bool _hashValid = true;
+        private bool _disposed;
+
+        public Sha256HashingReadStream(Stream inner) => _inner = inner;
+
+        public bool TryGetHexHash(out string? hex)
+        {
+            if (!_hashValid || _hashedUpTo != _inner.Length)
+            {
+                hex = null;
+                return false;
+            }
+            hex = Convert.ToHexString(_sha256.GetHashAndReset());
+            return true;
         }
 
-        return isUpdate
-            ? await provider.UpdateFileAsync(item.ExistingRemoteFileId!, encFileName, encStream, encryptedLength, appProps, progress, ct)
-            : await provider.UploadAsync(item.TargetParentFolderId, encFileName, encStream, encryptedLength, appProps, progress, ct);
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set => _inner.Position = value;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            long pos = _inner.Position;
+            int n = _inner.Read(buffer, offset, count);
+            if (n > 0) Track(pos, buffer.AsSpan(offset, n));
+            return n;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            long pos = _inner.Position;
+            int n = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (n > 0) Track(pos, buffer.Span[..n]);
+            return n;
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            long pos = _inner.Position;
+            int n = await _inner.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
+            if (n > 0) Track(pos, buffer.AsSpan(offset, n));
+            return n;
+        }
+
+        private void Track(long pos, ReadOnlySpan<byte> span)
+        {
+            if (!_hashValid) return;
+            if (pos == _hashedUpTo)
+            {
+                _sha256.AppendData(span);
+                _hashedUpTo += span.Length;
+            }
+            else if (pos + span.Length > _hashedUpTo)
+            {
+                int skip = (int)(_hashedUpTo - pos);
+                if (skip >= 0 && skip < span.Length)
+                {
+                    _sha256.AppendData(span[skip..]);
+                    _hashedUpTo += span.Length - skip;
+                }
+                else
+                {
+                    _hashValid = false;
+                }
+            }
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed && disposing)
+            {
+                _disposed = true;
+                _sha256.Dispose();
+            }
+            base.Dispose(disposing);
+        }
     }
 
     /// <summary>
