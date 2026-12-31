@@ -129,3 +129,14 @@ public interface IResumableCloudProvider : ICloudProvider
             progress,
             ct);
 }
+
+/// <summary>
+/// Optional extension for providers that can listen for near-real-time remote
+/// change notifications (e.g. GCS Pub/Sub pull subscription, Drive webhooks,
+/// S3 SQS). Invoking <paramref name="onRemoteChange"/> wakes the orchestrator's
+/// delta sync loop immediately via <c>RequestImmediateDeltaSync()</c>.
+/// </summary>
+public interface ICloudChangeNotifier : ICloudProvider
+{
+    Task ListenForChangesAsync(Action onRemoteChange, CancellationToken ct = default);
+}

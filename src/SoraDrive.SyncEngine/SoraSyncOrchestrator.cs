@@ -402,6 +402,26 @@ public sealed class SoraSyncOrchestrator : IDisposable
         StartExplorerDropWatcher(account.AccountId, mountPath);
         _ = Task.Run(() => QueueUnplacedLocalFiles(account.AccountId, mountPath), _runCts?.Token ?? CancellationToken.None);
         _ = RefreshAccountQuotaAsync(account.AccountId, provider, _runCts?.Token ?? CancellationToken.None);
+        if (provider is ICloudChangeNotifier changeNotifier)
+        {
+            var listenerCt = _runCts?.Token ?? CancellationToken.None;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await changeNotifier.ListenForChangesAsync(() =>
+                    {
+                        Interlocked.Increment(ref _remoteChangeNotificationCount);
+                        RequestImmediateDeltaSync();
+                    }, listenerCt);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    LogActivity($"{account.DisplayName}: change listener stopped ({ex.Message})");
+                }
+            }, listenerCt);
+        }
         LogActivity($"Mounted {account.DisplayName} ({rootItems.Count} root items)");
         RecalculateLocalStats();
         StatusChanged?.Invoke();
@@ -468,6 +488,8 @@ public sealed class SoraSyncOrchestrator : IDisposable
 
     private readonly ConcurrentDictionary<string, int> _deltaFailureCount = new();
     private readonly SemaphoreSlim _deltaWakeSignal = new(0, 1);
+    private long _remoteChangeNotificationCount;
+    public long RemoteChangeNotificationCount => Interlocked.Read(ref _remoteChangeNotificationCount);
 
     /// <summary>
     /// Push wake-up seam for immediate remote-to-local delta convergence.
@@ -824,7 +846,9 @@ public sealed class SoraSyncOrchestrator : IDisposable
                     account.GcsBucket,
                     account.GcsPrefix,
                     account.GcsCredentialsPath,
-                    tokenStore: _tokenStore)
+                    tokenStore: _tokenStore,
+                    maxResumableChunkBytes: CurrentConfig.GcsResumableMaxChunkBytes,
+                    pubSubSubscription: account.GcsPubSubSubscription)
                 : throw new InvalidOperationException("GCS bucket must be configured."),
             "sftp" => !string.IsNullOrWhiteSpace(account.SftpHost) && !string.IsNullOrWhiteSpace(account.SftpUsername)
                 ? new SftpProvider(

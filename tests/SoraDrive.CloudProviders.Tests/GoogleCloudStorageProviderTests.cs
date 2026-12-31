@@ -462,6 +462,70 @@ public sealed class GoogleCloudStorageProviderTests
             Assert.Equal(0, size % quantum);
     }
 
+    [Fact]
+    public async Task ListenForChangesAsync_PubSubPullSignalsBeforeAck_AndNoOpsWhenUnconfigured()
+    {
+        var unconfiguredCaptured = new List<CapturedRequest>();
+        var unconfigured = CreateProvider(new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError), unconfiguredCaptured));
+        bool signaled = false;
+        await unconfigured.ListenForChangesAsync(() => signaled = true);
+        Assert.False(signaled);
+        Assert.Empty(unconfiguredCaptured);
+
+        var events = new List<string>();
+        var captured = new List<CapturedRequest>();
+        using var cts = new CancellationTokenSource();
+        var handler = new FakeHandler(req =>
+        {
+            if (req.Uri.EndsWith(":pull", StringComparison.Ordinal))
+            {
+                events.Add("pull");
+                return JsonResponse("""{"receivedMessages":[{"ackId":"ack-1","message":{"data":"e30="}},{"ackId":"ack-2","message":{"data":"e30="}}]}""");
+            }
+            if (req.Uri.EndsWith(":acknowledge", StringComparison.Ordinal))
+            {
+                events.Add("ack");
+                string body = Encoding.UTF8.GetString(req.Body);
+                Assert.Contains("ack-1", body, StringComparison.Ordinal);
+                Assert.Contains("ack-2", body, StringComparison.Ordinal);
+                cts.Cancel();
+                return JsonResponse("{}");
+            }
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        }, captured);
+
+        var configured = new GoogleCloudStorageProvider(
+            "gcs-1",
+            "My GCS",
+            "my-bucket",
+            prefix: null,
+            credentialsPath: null,
+            tokenStore: new InMemoryTokenStore(),
+            httpClient: new HttpClient(handler),
+            pubSubSubscription: "projects/my-proj/subscriptions/my-sub",
+            pubSubBaseUrl: "https://pubsub.googleapis.com/v1");
+
+        await configured.ListenForChangesAsync(() => events.Add("signal"), cts.Token);
+
+        Assert.Equal(["pull", "signal", "ack"], events);
+    }
+
+    [Fact]
+    public async Task ListenForChangesAsync_RejectsInvalidSubscriptionPath()
+    {
+        var provider = new GoogleCloudStorageProvider(
+            "gcs-1",
+            "My GCS",
+            "my-bucket",
+            prefix: null,
+            credentialsPath: null,
+            tokenStore: new InMemoryTokenStore(),
+            httpClient: new HttpClient(new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError), [])),
+            pubSubSubscription: "projects/my-proj/../subscriptions/evil");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.ListenForChangesAsync(() => { }));
+    }
+
     private sealed class InMemoryTokenStore : ITokenStore
     {
         private OAuthTokenSet? _token = new()

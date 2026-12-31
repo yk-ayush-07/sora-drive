@@ -23,6 +23,8 @@ public sealed record CloudAccountConfig
     public string? GcsProjectId { get; init; }
     /// <summary>External service-account JSON key file path (never embedded in the repo/installer).</summary>
     public string? GcsCredentialsPath { get; init; }
+    /// <summary>Optional GCS Pub/Sub pull subscription (<c>projects/&lt;project&gt;/subscriptions/&lt;sub&gt;</c>) for push-triggered delta sync.</summary>
+    public string? GcsPubSubSubscription { get; init; }
     public string? SyncRootSubfolder { get; init; }
     public string? DeltaCursor { get; set; }
     public bool EncryptUploadsByDefault { get; init; } = true;

@@ -1,6 +1,6 @@
 ; Normal Windows Inno Setup script for Sora Drive (per-user install, no Developer Mode or MSIX needed)
 #define MyAppName "Sora Drive"
-#define MyAppVersion "2.2.0"
+#define MyAppVersion "2.3.0"
 #define MyAppPublisher "Sora Drive"
 #define MyAppExeName "SoraDrive.UI.exe"
 #define PublishDir "..\dist\SoraDrive-win-x64"

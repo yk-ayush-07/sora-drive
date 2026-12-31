@@ -22,10 +22,11 @@ namespace SoraDrive.CloudProviders.Gcs;
 /// or a service-account JSON key file loaded from an external path
 /// (never embedded), exchanged via a signed JWT bearer grant.
 /// </summary>
-public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, IResumableCloudProvider
+public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, IResumableCloudProvider, ICloudChangeNotifier
 {
     public const string DefaultApiBaseUrl = "https://storage.googleapis.com/storage/v1";
     public const string DefaultUploadBaseUrl = "https://storage.googleapis.com/upload/storage/v1";
+    public const string DefaultPubSubBaseUrl = "https://pubsub.googleapis.com/v1";
 
     public const int GcsChunkQuantumBytes = 256 * 1024; // GCS requires exact multiples of 256 KiB (except final chunk).
     public const int DefaultMaxResumableChunkBytes = 8 * 1024 * 1024;
@@ -37,6 +38,8 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
     private readonly HttpClient _httpClient;
     private readonly string _apiBaseUrl;
     private readonly string _uploadBaseUrl;
+    private readonly string _pubSubBaseUrl;
+    private readonly string? _pubSubSubscription;
     private readonly string? _explicitAccessToken;
     private readonly int _maxResumableChunkBytes;
 
@@ -61,7 +64,9 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         string? apiBaseUrl = null,
         string? uploadBaseUrl = null,
         string? accessToken = null,
-        int maxResumableChunkBytes = DefaultMaxResumableChunkBytes)
+        int maxResumableChunkBytes = DefaultMaxResumableChunkBytes,
+        string? pubSubSubscription = null,
+        string? pubSubBaseUrl = null)
     {
         AccountId = accountId ?? throw new ArgumentNullException(nameof(accountId));
         DisplayName = displayName ?? string.Empty;
@@ -78,6 +83,8 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         _httpClient = httpClient ?? HttpRetryHelper.CreatePooledClient();
         _apiBaseUrl = (string.IsNullOrWhiteSpace(apiBaseUrl) ? DefaultApiBaseUrl : apiBaseUrl.Trim()).TrimEnd('/');
         _uploadBaseUrl = (string.IsNullOrWhiteSpace(uploadBaseUrl) ? DefaultUploadBaseUrl : uploadBaseUrl.Trim()).TrimEnd('/');
+        _pubSubBaseUrl = (string.IsNullOrWhiteSpace(pubSubBaseUrl) ? DefaultPubSubBaseUrl : pubSubBaseUrl.Trim()).TrimEnd('/');
+        _pubSubSubscription = string.IsNullOrWhiteSpace(pubSubSubscription) ? null : pubSubSubscription.Trim().TrimStart('/');
         _explicitAccessToken = string.IsNullOrWhiteSpace(accessToken) ? null : accessToken.Trim();
     }
 
@@ -1131,6 +1138,117 @@ public sealed class GoogleCloudStorageProvider : IGenerationAwareCloudProvider, 
         if (!string.Equals(computedBase64, reported, StringComparison.Ordinal))
             throw new InvalidDataException("Object integrity check failed: MD5 mismatch between local content and server-reported hash.");
     }
+
+    // ------------------------------------------------------------------
+    // Push change notification listener (GCS Pub/Sub pull subscription)
+    // ------------------------------------------------------------------
+
+    public async Task ListenForChangesAsync(Action onRemoteChange, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(_pubSubSubscription))
+            return;
+
+        if (!IsValidPubSubSubscription(_pubSubSubscription))
+            throw new ArgumentException($"Invalid Pub/Sub subscription path '{_pubSubSubscription}'. Expected 'projects/<project>/subscriptions/<name>'.");
+
+        string pullUrl = $"{_pubSubBaseUrl}/{_pubSubSubscription}:pull";
+        string ackUrl = $"{_pubSubBaseUrl}/{_pubSubSubscription}:acknowledge";
+        int consecutiveFailures = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var pullResp = await SendAuthorizedAsync(() =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, pullUrl);
+                    req.Content = new StringContent("{\"maxMessages\":20}", Encoding.UTF8, "application/json");
+                    return req;
+                }, ct).ConfigureAwait(false);
+
+                // Stop cleanly on deterministic auth/config failures instead of hammering Pub/Sub.
+                if (pullResp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
+                    return;
+
+                if (!pullResp.IsSuccessStatusCode)
+                {
+                    consecutiveFailures++;
+                    double delaySec = Math.Min(60, Math.Pow(2, Math.Min(consecutiveFailures, 6)));
+                    await Task.Delay(TimeSpan.FromSeconds(delaySec) + TimeSpan.FromMilliseconds(Random.Shared.Next(100, 500)), ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                consecutiveFailures = 0;
+                string body = await pullResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var ackIds = ParsePubSubAckIds(body);
+                if (ackIds.Count == 0)
+                    continue;
+
+                // Signal delta sync FIRST, then acknowledge so a crash cannot silently lose notifications.
+                onRemoteChange();
+
+                string ackPayload = JsonSerializer.Serialize(new { ackIds });
+                using var ackResp = await SendAuthorizedAsync(() =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, ackUrl);
+                    req.Content = new StringContent(ackPayload, Encoding.UTF8, "application/json");
+                    return req;
+                }, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch
+            {
+                consecutiveFailures++;
+                double delaySec = Math.Min(60, Math.Pow(2, Math.Min(consecutiveFailures, 6)));
+                try { await Task.Delay(TimeSpan.FromSeconds(delaySec) + TimeSpan.FromMilliseconds(Random.Shared.Next(100, 500)), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+    }
+
+    private static bool IsValidPubSubSubscription(string subscription)
+    {
+        if (subscription.Contains("..", StringComparison.Ordinal) ||
+            subscription.Contains('?', StringComparison.Ordinal) ||
+            subscription.Contains('#', StringComparison.Ordinal) ||
+            subscription.Any(char.IsWhiteSpace))
+            return false;
+
+        string[] parts = subscription.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length == 4 &&
+               string.Equals(parts[0], "projects", StringComparison.Ordinal) &&
+               string.Equals(parts[2], "subscriptions", StringComparison.Ordinal);
+    }
+
+    private static List<string> ParsePubSubAckIds(string json)
+    {
+        var ids = new List<string>();
+        if (string.IsNullOrWhiteSpace(json))
+            return ids;
+
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("receivedMessages", out var messages) ||
+            messages.ValueKind != JsonValueKind.Array)
+            return ids;
+
+        foreach (var msg in messages.EnumerateArray())
+        {
+            if (msg.TryGetProperty("ackId", out var ackProp) &&
+                ackProp.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(ackProp.GetString()))
+            {
+                ids.Add(ackProp.GetString()!);
+            }
+        }
+        return ids;
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
 
     private sealed class Md5HashingReadStream : Stream
     {
